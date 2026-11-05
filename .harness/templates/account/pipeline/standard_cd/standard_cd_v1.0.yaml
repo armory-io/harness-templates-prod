@@ -1,0 +1,27 @@
+template:
+  name: standard_cd
+  identifier: standard_cd
+  versionLabel: v1.0
+  type: Pipeline
+  description: Standard CD pipeline. Followed via stable, never pinned. Inputs are fixed for the life of this identifier; a breaking change ships as standard_cd_2.
+  spec:
+    stages:
+      - stage:
+          name: Deploy
+          identifier: Deploy
+          template:
+            templateRef: account.deploy_k8s_stage
+            versionLabel: v2.0
+            templateInputs:
+              type: Deployment
+              spec:
+                service:
+                  serviceRef: <+input>
+                environment:
+                  environmentRef: <+input>
+                  infrastructureDefinitions: <+input>
+    variables:
+      - name: commit_sha
+        type: String
+        description: Full Git commit SHA being deployed
+        value: <+input>

@@ -1,0 +1,11 @@
+# Applied to the PRODUCTION account by .harness/pipelines/publish-production.yaml via the v1 set-stable API.
+# Edited ONLY in its own PR (never in the same PR as the template that introduced the version): revert that PR
+# to roll back. Pipeline templates: moving stable is a fleet-wide release, inputs must be identical.
+production:
+  account:
+    pipeline:
+      standard_cd: v1.0
+    stage:
+      deploy_k8s_stage: v2.0
+    step:
+      run_security_scan: v1.2

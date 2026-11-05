@@ -1,0 +1,46 @@
+template:
+  name: deploy_k8s_stage
+  identifier: deploy_k8s_stage
+  versionLabel: v2.0
+  type: Stage
+  description: Kubernetes rolling deploy preceded by a security scan. Service and environment are runtime inputs.
+  spec:
+    type: Deployment
+    spec:
+      deploymentType: Kubernetes
+      service:
+        serviceRef: <+input>
+      environment:
+        environmentRef: <+input>
+        deployToAll: false
+        infrastructureDefinitions: <+input>
+      execution:
+        steps:
+          - step:
+              name: Security Scan
+              identifier: Security_Scan
+              template:
+                templateRef: account.run_security_scan
+                versionLabel: v1.2
+          - step:
+              name: Rolling Deployment
+              identifier: Rolling_Deployment
+              type: K8sRollingDeploy
+              timeout: 10m
+              spec:
+                skipDryRun: false
+                pruningEnabled: false
+        rollbackSteps:
+          - step:
+              name: Rolling Rollback
+              identifier: Rolling_Rollback
+              type: K8sRollingRollback
+              timeout: 10m
+              spec:
+                pruningEnabled: false
+    failureStrategies:
+      - onFailure:
+          errors:
+            - AllErrors
+          action:
+            type: StageRollback

@@ -1,0 +1,33 @@
+name: template-pr-checks
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: pip install --quiet pyyaml yamllint
+      - run: yamllint .harness variables stable.yaml
+      - name: Lint (same rules as sandbox)
+        run: python scripts/check_templates.py lint
+      - name: Stable move keeps inputs identical
+        run: python scripts/check_templates.py stable --base origin/${{ github.base_ref }}
+      - name: One logical change per PR (templates XOR stable.yaml)
+        run: |
+          files=$(git diff --name-only origin/${{ github.base_ref }}...HEAD)
+          if echo "$files" | grep -q '^\.harness/templates/' && echo "$files" | grep -q '^stable.yaml$'; then
+            echo "Template changes and a stable move must be separate PRs (so each reverts cleanly)"; exit 1
+          fi
+      - name: Template PRs must be promotion PRs
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          files=$(git diff --name-only origin/${{ github.base_ref }}...HEAD)
+          if echo "$files" | grep -q '^\.harness/templates/'; then
+            echo "$TITLE" | grep -Eq '^promote: templates at [0-9a-f]{40}$' \
+              || { echo "Template content may only change via the promotion pipeline (title: 'promote: templates at <sha>')"; exit 1; }
+          fi

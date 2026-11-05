@@ -1,0 +1,65 @@
+# Runs in the PRODUCTION Harness account when a PR merges to main (promotion PR or stable.yaml PR).
+# Registers new/changed template files, applies stable.yaml, tags the release and records the promoted sandbox SHA.
+# Uses the production publish service account: the only identity with template create/edit here.
+pipeline:
+  name: Publish Templates Production
+  identifier: Publish_Templates_Production
+  projectIdentifier: platform_templates
+  orgIdentifier: default
+  properties:
+    ci:
+      codebase:
+        connectorRef: account.prod_templates_github
+        repoName: harness-templates-prod
+        build: <+input>   # merge commit SHA
+  stages:
+    - stage:
+        name: Publish
+        identifier: Publish
+        type: CI
+        spec:
+          cloneCodebase: true
+          platform: { os: Linux, arch: Amd64 }
+          runtime: { type: Cloud, spec: {} }
+          execution:
+            steps:
+              - step:
+                  type: Run
+                  name: Register Templates
+                  identifier: Register_Templates
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      TF_VAR_account_id: <+account.identifier>
+                      TF_VAR_api_key: <+secrets.getValue("account.prod_publish_key")>
+                      TF_VAR_repo: acme/harness-templates-prod
+                      TF_VAR_connector_ref: account.prod_templates_github
+                      TF_VAR_branch: main
+                    command: |
+                      set -euo pipefail
+                      (cd register && terraform init -input=false && terraform apply -input=false -auto-approve)
+              - step:
+                  type: Run
+                  name: Apply Stable
+                  identifier: Apply_Stable
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      HARNESS_API_KEY: <+secrets.getValue("account.prod_publish_key")>
+                      ACCOUNT: <+account.identifier>
+                      GIT_SHA: <+codebase.commitSha>
+                    command: |
+                      set -euo pipefail
+                      scripts/set_stable.sh production stable.yaml
+              - step:
+                  type: Run
+                  name: Tag Release
+                  identifier: Tag_Release
+                  description: templates-YYYY.MM.DD.N on this repo; promoted-<date> on the sandbox repo so the next classify diff starts here
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      GH_TOKEN: <+secrets.getValue("account.prod_templates_tag_token")>
+                    command: |
+                      set -euo pipefail
+                      scripts/tag_release.sh "<+codebase.commitSha>"

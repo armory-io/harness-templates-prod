@@ -1,0 +1,6 @@
+# Account variables templates in this repo may reference as <+variable.account.NAME>.
+# Identifiers must exist in BOTH accounts. They are created and valued by harness-account-iacm
+# (base/variables.tf), never here. CI fails a template that references a name not listed.
+account_variables:
+  - trivy_version
+  - plugin_docker_version
