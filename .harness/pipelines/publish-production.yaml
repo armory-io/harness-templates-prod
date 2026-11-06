@@ -32,7 +32,7 @@ pipeline:
                     envVariables:
                       TF_VAR_account_id: <+account.identifier>
                       TF_VAR_api_key: <+secrets.getValue("account.prod_publish_key")>
-                      TF_VAR_repo: acme/harness-templates-prod
+                      TF_VAR_repo: armory-io/harness-templates-prod
                       TF_VAR_connector_ref: account.prod_templates_github
                       TF_VAR_branch: main
                     command: |
