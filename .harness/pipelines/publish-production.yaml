@@ -1,65 +1,63 @@
-# Runs in the PRODUCTION Harness account when a PR merges to main (promotion PR or stable.yaml PR).
-# Registers new/changed template files, applies stable.yaml, tags the release and records the promoted sandbox SHA.
-# Uses the production publish service account: the only identity with template create/edit here.
+# Runs in Harness project InternalOps/Template_Promotion_Management when a PR merges to main of this repo.
+# Registers new/changed org-scope templates, applies stable.yaml, tags the release.
+# Connector, repo, org and secret ids are UPPER_CASE account variables (set by harness-account-iacm).
 pipeline:
+  id: publish_production
   name: Publish Templates Production
-  identifier: Publish_Templates_Production
-  projectIdentifier: platform_templates
-  orgIdentifier: default
-  properties:
-    ci:
-      codebase:
-        connectorRef: account.prod_templates_github
-        repoName: harness-templates-prod
-        build: <+input>   # merge commit SHA
+  clone:
+    connector: <+variable.account.GITHUB_CONNECTOR_ID>
+    repo: <+variable.account.TEMPLATES_PROD_REPO>
+    ref:
+      name: main
+      type: branch
+  on:
+    - push:
+        branches: [main]
+  env:
+    TF_VAR_account_id: <+account.identifier>
+    TF_VAR_org_id: <+variable.account.TEMPLATE_ORG>
+    TF_VAR_repo: <+variable.account.TEMPLATES_PROD_REPO>
+    TF_VAR_connector_ref: <+variable.account.GITHUB_CONNECTOR_ID>
+    TF_VAR_branch: main
   stages:
-    - stage:
-        name: Publish
-        identifier: Publish
-        type: CI
-        spec:
-          cloneCodebase: true
-          platform: { os: Linux, arch: Amd64 }
-          runtime: { type: Cloud, spec: {} }
-          execution:
-            steps:
-              - step:
-                  type: Run
-                  name: Register Templates
-                  identifier: Register_Templates
-                  spec:
-                    shell: Bash
-                    envVariables:
-                      TF_VAR_account_id: <+account.identifier>
-                      TF_VAR_api_key: <+secrets.getValue("account.prod_publish_key")>
-                      TF_VAR_repo: armory-io/harness-templates-prod
-                      TF_VAR_connector_ref: account.prod_templates_github
-                      TF_VAR_branch: main
-                    command: |
-                      set -euo pipefail
-                      (cd register && terraform init -input=false && terraform apply -input=false -auto-approve)
-              - step:
-                  type: Run
-                  name: Apply Stable
-                  identifier: Apply_Stable
-                  spec:
-                    shell: Bash
-                    envVariables:
-                      HARNESS_API_KEY: <+secrets.getValue("account.prod_publish_key")>
-                      ACCOUNT: <+account.identifier>
-                      GIT_SHA: <+codebase.commitSha>
-                    command: |
-                      set -euo pipefail
-                      scripts/set_stable.sh production stable.yaml
-              - step:
-                  type: Run
-                  name: Tag Release
-                  identifier: Tag_Release
-                  description: templates-YYYY.MM.DD.N on this repo; promoted-<date> on the sandbox repo so the next classify diff starts here
-                  spec:
-                    shell: Bash
-                    envVariables:
-                      GH_TOKEN: <+secrets.getValue("account.prod_templates_tag_token")>
-                    command: |
-                      set -euo pipefail
-                      scripts/tag_release.sh "<+codebase.commitSha>"
+    - id: publish
+      name: publish
+      runtime: cloud
+      steps:
+        - id: register_templates
+          name: Register Templates
+          run:
+            container:
+              image: hashicorp/terraform:<+variable.account.TERRAFORM_VERSION>
+            shell: sh
+            env:
+              TF_VAR_api_key: <+secrets.getValue(<+variable.account.PUBLISH_KEY_SECRET_ID>)>
+            script: |-
+              cd register
+              terraform init -input=false
+              terraform apply -input=false -auto-approve
+        - id: apply_stable
+          name: Apply Stable
+          run:
+            container:
+              image: mikefarah/yq:latest
+            shell: sh
+            env:
+              HARNESS_API_KEY: <+secrets.getValue(<+variable.account.PUBLISH_KEY_SECRET_ID>)>
+              ACCOUNT: <+account.identifier>
+              TEMPLATE_ORG: <+variable.account.TEMPLATE_ORG>
+              GIT_SHA: <+codebase.commitSha>
+            script: |-
+              apk add --no-cache curl bash
+              scripts/set_stable.sh production stable.yaml
+        - id: tag_release
+          name: Tag Release
+          run:
+            container:
+              image: alpine/git:latest
+            shell: sh
+            env:
+              GH_TOKEN: <+secrets.getValue(<+variable.account.TAG_TOKEN_SECRET_ID>)>
+            script: |-
+              apk add --no-cache bash
+              scripts/tag_release.sh "<+codebase.commitSha>"
