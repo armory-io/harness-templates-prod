@@ -1,5 +1,5 @@
 # Runs in Harness project InternalOps/Template_Promotion_Management when a PR merges to main of this repo.
-# Registers new/changed org-scope templates, applies stable.yaml, tags the release.
+# Registers new/changed org-scope templates, applies stable.yaml. No tags: the merge commit SHA is the release identifier.
 # Connector, repo, org and secret ids are UPPER_CASE account variables (set by harness-account-iacm).
 pipeline:
   id: publish_production
@@ -50,14 +50,3 @@ pipeline:
             script: |-
               apk add --no-cache curl bash
               scripts/set_stable.sh production stable.yaml
-        - id: tag_release
-          name: Tag Release
-          run:
-            container:
-              image: alpine/git:latest
-            shell: sh
-            env:
-              GH_TOKEN: <+secrets.getValue(<+variable.account.TAG_TOKEN_SECRET_ID>)>
-            script: |-
-              apk add --no-cache bash
-              scripts/tag_release.sh "<+codebase.commitSha>"
