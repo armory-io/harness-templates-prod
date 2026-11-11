@@ -14,6 +14,20 @@ pipeline:
         connectorRef: account.HarnessArmoryIoGithubConnector
         repoName: harness-templates-prod
         build: <+input>
+  variables:
+    # The Agent step needs an agent image pull path and an Anthropic API key secret, neither configured yet.
+    # Until then it stays off so PRs do not carry a failing check.
+    - name: ENABLE_AI_REVIEW
+      type: String
+      value: <+input>.default(false).allowedValues(true,false)
+    # GitHub App used to post the validation comment (ids are not secret; the private key is the Harness secret
+    # account.harness-armoryio-githubconnector). Move to account variables with the other defaults when convenient.
+    - name: GITHUB_APP_ID
+      type: String
+      value: "5688774"
+    - name: GITHUB_APP_INSTALLATION_ID
+      type: String
+      value: "180662858"
   stages:
     - stage:
         name: Validate
@@ -27,53 +41,43 @@ pipeline:
             steps:
               - step:
                   type: Run
-                  name: Lint
-                  identifier: Lint
-                  spec:
-                    shell: Bash
-                    command: |
-                      set -euo pipefail
-                      pip install --quiet pyyaml
-                      python3 scripts/check_templates.py lint
-              - step:
-                  type: Run
-                  name: Stable moves keep inputs
-                  identifier: Stable_Check
-                  spec:
-                    shell: Bash
-                    command: |
-                      set -euo pipefail
-                      git fetch --quiet origin "<+codebase.targetBranch>"
-                      pip install --quiet pyyaml
-                      python3 scripts/check_templates.py stable --base "origin/<+codebase.targetBranch>"
-              - step:
-                  type: Run
-                  name: One logical change per PR
-                  identifier: One_Change
-                  spec:
-                    shell: Bash
-                    command: |
-                      set -euo pipefail
-                      base="origin/<+codebase.targetBranch>"
-                      t=$(git diff --name-only "$base...HEAD" -- .harness/templates | wc -l)
-                      s=$(git diff --name-only "$base...HEAD" -- stable.yaml | wc -l)
-                      if [ "$t" -gt 0 ] && [ "$s" -gt 0 ]; then
-                        echo "templates and stable.yaml must not change in one PR" >&2; exit 1
-                      fi
-              - step:
-                  type: Run
-                  name: Promotion title
-                  identifier: Promotion_Title
+                  name: Run checks
+                  identifier: Run_Checks
                   spec:
                     shell: Bash
                     envVariables:
                       PR_TITLE: <+codebase.prTitle>
+                      TARGET: <+codebase.targetBranch>
+                      APP_ID: <+pipeline.variables.GITHUB_APP_ID>
+                      INSTALLATION_ID: <+pipeline.variables.GITHUB_APP_INSTALLATION_ID>
+                      APP_KEY: <+secrets.getValue("account.harness-armoryio-githubconnector")>
+                      REPO: <+variable.account.TEMPLATES_PROD_REPO>
+                      PR_NUMBER: <+codebase.prNumber>
+                      EXEC_URL: <+pipeline.executionUrl>
                     command: |
-                      set -euo pipefail
-                      if git diff --name-only "origin/<+codebase.targetBranch>...HEAD" -- .harness/templates | grep -q .; then
-                        echo "$PR_TITLE" | grep -Eq '^promote: templates at [0-9a-f]{40}$' \
-                          || { echo "template PRs must be titled 'promote: templates at <40-hex sha>'" >&2; exit 1; }
-                      fi
+                      set -uo pipefail
+                      pip install --quiet pyyaml
+                      git fetch --quiet origin "$TARGET"
+                      base="origin/$TARGET"
+                      rc=0
+                      {
+                        echo "== lint"; python3 scripts/check_templates.py lint || rc=1
+                        echo "== stable moves keep inputs"; python3 scripts/check_templates.py stable --base "$base" || rc=1
+                        echo "== one logical change per PR"
+                        t=$(git diff --name-only "$base...HEAD" -- .harness/templates | wc -l)
+                        s=$(git diff --name-only "$base...HEAD" -- stable.yaml | wc -l)
+                        if [ "$t" -gt 0 ] && [ "$s" -gt 0 ]; then echo "FAIL templates and stable.yaml must not change in one PR"; rc=1; else echo ok; fi
+                        echo "== promotion title"
+                        if [ "$t" -gt 0 ]; then
+                          if echo "$PR_TITLE" | grep -Eq '^promote: templates at [0-9a-f]{40}$'; then echo ok
+                          else echo "FAIL template PRs must be titled 'promote: templates at <40-hex sha>' (got: $PR_TITLE)"; rc=1; fi
+                        else echo "no template changes, not required"; fi
+                        exit $rc
+                      } 2>&1 | tee validate.txt
+                      rc=${PIPESTATUS[0]}
+                      [ $rc -eq 0 ] && st=SUCCEEDED || st=FAILED
+                      SECTION=validate STATUS=$st BODY_FILE=validate.txt python3 scripts/pr_comment.py
+                      exit $rc
     - stage:
         name: Plan
         identifier: Plan
@@ -97,17 +101,32 @@ pipeline:
                       TF_VAR_connector_ref: <+variable.account.GITHUB_CONNECTOR_ID>
                       TF_VAR_api_key: <+secrets.getValue(<+variable.account.PUBLISH_KEY_SECRET_ID>)>
                       TERRAFORM_VERSION: <+variable.account.TERRAFORM_VERSION>
+                      APP_ID: <+pipeline.variables.GITHUB_APP_ID>
+                      INSTALLATION_ID: <+pipeline.variables.GITHUB_APP_INSTALLATION_ID>
+                      APP_KEY: <+secrets.getValue("account.harness-armoryio-githubconnector")>
+                      REPO: <+variable.account.TEMPLATES_PROD_REPO>
+                      PR_NUMBER: <+codebase.prNumber>
+                      EXEC_URL: <+pipeline.executionUrl>
                     command: |
-                      set -euo pipefail
-                      curl -fsSL -o /tmp/tf.zip "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
-                      unzip -q -o /tmp/tf.zip -d /tmp && sudo mv /tmp/terraform /usr/local/bin/terraform 2>/dev/null || mv /tmp/terraform /usr/local/bin/terraform
-                      cd register
-                      terraform init -input=false
-                      terraform plan -input=false -no-color | tee ../plan.txt
+                      set -uo pipefail
+                      {
+                        curl -fsSL -o /tmp/tf.zip "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip" \
+                          && unzip -q -o /tmp/tf.zip -d /tmp && { sudo mv /tmp/terraform /usr/local/bin/terraform 2>/dev/null || mv /tmp/terraform /usr/local/bin/terraform; } \
+                          && cd register && terraform init -input=false -no-color && terraform plan -input=false -no-color
+                      } 2>&1 | tee plan.txt
+                      rc=${PIPESTATUS[0]}
+                      [ $rc -eq 0 ] && st=SUCCEEDED || st=FAILED
+                      # keep the resource-level summary first so it survives trimming
+                      { grep -E '^(Plan:|No changes|  # |Error)' plan.txt; echo; tail -n 40 plan.txt; } > plan-summary.txt
+                      SECTION=plan STATUS=$st BODY_FILE=plan-summary.txt python3 scripts/pr_comment.py
+                      exit $rc
     - stage:
         name: AI Review
         identifier: AI_Review
         type: CI
+        when:
+          pipelineStatus: Success
+          condition: <+pipeline.variables.ENABLE_AI_REVIEW> == "true"
         spec:
           cloneCodebase: true
           platform: { os: Linux, arch: Amd64 }
@@ -118,9 +137,34 @@ pipeline:
                   type: Agent
                   name: Review PR
                   identifier: Review_PR
+                  timeout: 15m
                   spec:
-                    agentName: template_pr_reviewer@1.0.0
+                    agentName: template_pr_review@1.0.0
                     agentSettings: ""
+              - step:
+                  type: Run
+                  name: Comment review
+                  identifier: Comment_Review
+                  when:
+                    stageStatus: All
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      APP_ID: <+pipeline.variables.GITHUB_APP_ID>
+                      INSTALLATION_ID: <+pipeline.variables.GITHUB_APP_INSTALLATION_ID>
+                      APP_KEY: <+secrets.getValue("account.harness-armoryio-githubconnector")>
+                      REPO: <+variable.account.TEMPLATES_PROD_REPO>
+                      PR_NUMBER: <+codebase.prNumber>
+                      EXEC_URL: <+pipeline.executionUrl>
+                    command: |
+                      set -uo pipefail
+                      f=/harness/.agent/output/review.md
+                      if [ -f "$f" ]; then
+                        grep -q '^REQUEST_CHANGES' "$f" && st=FAILED || st=SUCCEEDED
+                      else
+                        echo "The review agent produced no report." > /tmp/review.md; f=/tmp/review.md; st=FAILED
+                      fi
+                      SECTION=review STATUS=$st BODY_FILE=$f python3 scripts/pr_comment.py
     - stage:
         name: Gate
         identifier: Gate
@@ -129,7 +173,7 @@ pipeline:
         when:
           pipelineStatus: All
         spec:
-          cloneCodebase: false
+          cloneCodebase: true
           platform: { os: Linux, arch: Amd64 }
           runtime: { type: Cloud, spec: {} }
           execution:
@@ -143,9 +187,19 @@ pipeline:
                     envVariables:
                       VALIDATE: <+pipeline.stages.Validate.status>
                       PLAN: <+pipeline.stages.Plan.status>
+                      APP_ID: <+pipeline.variables.GITHUB_APP_ID>
+                      INSTALLATION_ID: <+pipeline.variables.GITHUB_APP_INSTALLATION_ID>
+                      APP_KEY: <+secrets.getValue("account.harness-armoryio-githubconnector")>
+                      REPO: <+variable.account.TEMPLATES_PROD_REPO>
+                      PR_NUMBER: <+codebase.prNumber>
+                      EXEC_URL: <+pipeline.executionUrl>
                     command: |
                       set -u
-                      echo "Validate=$VALIDATE Plan=$PLAN"
+                      echo "Validate=$VALIDATE Plan=$PLAN" | tee gate.txt
+                      rc=0
                       for s in "$VALIDATE" "$PLAN"; do
-                        case "$s" in SUCCEEDED|SUCCESS) ;; *) echo "validation did not succeed" >&2; exit 1 ;; esac
+                        case "$s" in SUCCEEDED|SUCCESS) ;; *) rc=1 ;; esac
                       done
+                      [ $rc -eq 0 ] && st=SUCCEEDED || st=FAILED
+                      SECTION=gate STATUS=$st BODY_FILE=gate.txt python3 scripts/pr_comment.py
+                      [ $rc -eq 0 ] || { echo "validation did not succeed" >&2; exit 1; }
