@@ -15,11 +15,10 @@ pipeline:
         repoName: harness-templates-prod
         build: <+input>
   variables:
-    # The Agent step needs an agent image pull path and an Anthropic API key secret, neither configured yet.
-    # Until then it stays off so PRs do not carry a failing check.
+    # AI review via the template_pr_review worker agent; set false to skip it.
     - name: ENABLE_AI_REVIEW
       type: String
-      value: <+input>.default(false).allowedValues(true,false)
+      value: <+input>.default(true).allowedValues(true,false)
     # GitHub App used to post the validation comment (ids are not secret; the private key is the Harness secret
     # account.harness-armoryio-githubconnector). Move to account variables with the other defaults when convenient.
     - name: GITHUB_APP_ID
@@ -139,7 +138,7 @@ pipeline:
                   identifier: Review_PR
                   timeout: 15m
                   spec:
-                    agentName: template_pr_review@1.0.0
+                    agentName: template_pr_review@1.0.1
                     agentSettings: ""
               - step:
                   type: Run
