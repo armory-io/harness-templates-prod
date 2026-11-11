@@ -1,0 +1,14 @@
+inputSet:
+  name: main_branch
+  identifier: main_branch
+  orgIdentifier: InternalOps
+  projectIdentifier: Template_Promotion_Management
+  pipeline:
+    identifier: publish_production
+    properties:
+      ci:
+        codebase:
+          build:
+            type: branch
+            spec:
+              branch: <+trigger.branch>
