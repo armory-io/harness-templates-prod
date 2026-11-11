@@ -6,13 +6,12 @@ in `harness-templates-sandbox`. Stable moves are a *separate* PR that edits `sta
 
 - Branch protection: no direct pushes, no force pushes, required checks, linear history, CODEOWNERS (platform
   owners + template owners on templates; platform owners on `stable.yaml`).
-- On merge, `.harness/pipelines/publish-production.yaml` (production account, publish service account) registers new
-  or changed files (`register/`), applies `stable.yaml` (`scripts/set_stable.sh`). No tags: the merge commit SHA identifies a release.
+- On merge, `.harness/pipelines/publish-production.yaml` (production account, publish service account) applies `stable.yaml` (`scripts/set_stable.sh`). No tags: the merge commit SHA identifies a release.
 - **Rollback = revert the PR.** The publish pipeline re-applies the previous content / previous stable.
 - Production runs from this repo's default branch only.
 
 ```
-.harness/templates/account/...   promoted content (same layout as sandbox)
+.harness/orgs/InternalOps/templates/<id>/...   promoted content, registered by Harness GitX
 stable.yaml                      production stable markers (own PR, never bundled with template changes)
 variables/required.yaml          copy of the account variable contract
 ```

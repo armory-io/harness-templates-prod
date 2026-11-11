@@ -3,6 +3,7 @@ template:
   identifier: deploy_k8s_stage
   versionLabel: v2.0
   type: Stage
+  orgIdentifier: InternalOps
   description: Kubernetes rolling deploy preceded by a security scan. Service and environment are runtime inputs.
   spec:
     type: Deployment

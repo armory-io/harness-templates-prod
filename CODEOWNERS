@@ -1,9 +1,8 @@
 # Production templates repo. Humans do not author here: content arrives from the sandbox repo by promotion PR.
 # Both approvals are required on a promotion PR: that is the release sign-off.
-/.harness/templates/      @armory-io/platform-owners @armory-io/template-owners
+/.harness/orgs/           @armory-io/platform-owners @armory-io/template-owners
 /stable.yaml              @armory-io/platform-owners
 /variables/               @armory-io/platform-owners
-/register/                @armory-io/platform-owners
 /scripts/                 @armory-io/platform-owners
 /.harness/pipelines/      @armory-io/platform-owners
 /.github/                 @armory-io/platform-owners

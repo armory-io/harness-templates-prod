@@ -3,6 +3,7 @@ template:
   identifier: standard_cd
   versionLabel: v1.0
   type: Pipeline
+  orgIdentifier: InternalOps
   description: Standard CD pipeline. Followed via stable, never pinned. Inputs are fixed for the life of this identifier; a breaking change ships as standard_cd_2.
   spec:
     stages:

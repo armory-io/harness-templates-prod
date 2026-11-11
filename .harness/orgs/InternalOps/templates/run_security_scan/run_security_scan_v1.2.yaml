@@ -3,6 +3,7 @@ template:
   identifier: run_security_scan
   versionLabel: v1.2
   type: Step
+  orgIdentifier: InternalOps
   description: Filesystem vulnerability scan. Tool version comes from an account variable, never a literal.
   spec:
     type: Run
