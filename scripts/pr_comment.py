@@ -2,7 +2,7 @@
 """Create or update the single validation comment on a pull request, one section per CI stage.
 
 Authenticates as the GitHub App (JWT signed with openssl, exchanged for an installation token), so no personal
-token is needed. Env: APP_ID, INSTALLATION_ID, APP_KEY (PEM), REPO (owner/name), PR_NUMBER, SECTION (validate|plan|gate),
+token is needed. Env: APP_ID, INSTALLATION_ID, APP_KEY (PEM), REPO (owner/name), PR_NUMBER, SECTION (validate|plan|review|gate),
 STATUS (SUCCEEDED|FAILED|...), BODY_FILE (optional text), EXEC_URL (optional link back to the Harness run).
 """
 import base64
@@ -17,7 +17,7 @@ import urllib.request
 
 API = "https://api.github.com"
 MARK = "<!-- harness-pr-validate -->"
-ORDER = [("validate", "Validate"), ("plan", "Terraform plan"), ("gate", "Gate")]
+ORDER = [("validate", "Validate"), ("plan", "Terraform plan"), ("review", "AI review"), ("gate", "Gate")]
 MAX_BODY = 6000
 
 

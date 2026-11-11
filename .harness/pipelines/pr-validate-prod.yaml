@@ -137,9 +137,34 @@ pipeline:
                   type: Agent
                   name: Review PR
                   identifier: Review_PR
+                  timeout: 15m
                   spec:
-                    agentName: template_pr_reviewer@1.0.0
+                    agentName: template_pr_review@1.0.0
                     agentSettings: ""
+              - step:
+                  type: Run
+                  name: Comment review
+                  identifier: Comment_Review
+                  when:
+                    stageStatus: All
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      APP_ID: <+pipeline.variables.GITHUB_APP_ID>
+                      INSTALLATION_ID: <+pipeline.variables.GITHUB_APP_INSTALLATION_ID>
+                      APP_KEY: <+secrets.getValue("account.harness-armoryio-githubconnector")>
+                      REPO: <+variable.account.TEMPLATES_PROD_REPO>
+                      PR_NUMBER: <+codebase.prNumber>
+                      EXEC_URL: <+pipeline.executionUrl>
+                    command: |
+                      set -uo pipefail
+                      f=/harness/.agent/output/review.md
+                      if [ -f "$f" ]; then
+                        grep -q '^REQUEST_CHANGES' "$f" && st=FAILED || st=SUCCEEDED
+                      else
+                        echo "The review agent produced no report." > /tmp/review.md; f=/tmp/review.md; st=FAILED
+                      fi
+                      SECTION=review STATUS=$st BODY_FILE=$f python3 scripts/pr_comment.py
     - stage:
         name: Gate
         identifier: Gate
