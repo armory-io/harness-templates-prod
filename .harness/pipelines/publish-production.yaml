@@ -38,13 +38,16 @@ pipeline:
                       TF_VAR_branch: main
                       TF_VAR_api_key: <+secrets.getValue(<+variable.account.PUBLISH_KEY_SECRET_ID>)>
                       TERRAFORM_VERSION: <+variable.account.TERRAFORM_VERSION>
+                      # Temporary: the provider hides the HTTP status behind "giving up after 11 attempt(s)".
+                      # Remove once the org-scope create failure is understood.
+                      TF_LOG: DEBUG
                     command: |
                       set -euo pipefail
                       curl -fsSL -o /tmp/tf.zip "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
                       unzip -q -o /tmp/tf.zip -d /tmp && sudo mv /tmp/terraform /usr/local/bin/terraform 2>/dev/null || mv /tmp/terraform /usr/local/bin/terraform
                       cd register
                       terraform init -input=false
-                      terraform apply -input=false -auto-approve
+                      terraform apply -input=false -auto-approve -no-color
               - step:
                   type: Run
                   name: Apply Stable
