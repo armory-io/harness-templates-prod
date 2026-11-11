@@ -138,7 +138,7 @@ pipeline:
                   identifier: Review_PR
                   timeout: 15m
                   spec:
-                    agentName: template_pr_review@1.0.1
+                    agentName: template_pr_review@1.0.2
                     agentSettings: ""
               - step:
                   type: Run
