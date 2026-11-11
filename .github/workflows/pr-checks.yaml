@@ -19,7 +19,7 @@ jobs:
       - name: One logical change per PR (templates XOR stable.yaml)
         run: |
           files=$(git diff --name-only origin/${{ github.base_ref }}...HEAD)
-          if echo "$files" | grep -q '^\.harness/templates/' && echo "$files" | grep -q '^stable.yaml$'; then
+          if echo "$files" | grep -q '^\.harness/orgs/' && echo "$files" | grep -q '^stable.yaml$'; then
             echo "Template changes and a stable move must be separate PRs (so each reverts cleanly)"; exit 1
           fi
       - name: Template PRs must be promotion PRs
@@ -27,7 +27,8 @@ jobs:
           TITLE: ${{ github.event.pull_request.title }}
         run: |
           files=$(git diff --name-only origin/${{ github.base_ref }}...HEAD)
-          if echo "$files" | grep -q '^\.harness/templates/'; then
+          c=$(python3 scripts/check_templates.py classify --base origin/${{ github.base_ref }} | grep -Ec ': (bugfix|minor|major|retire)' || true)
+          if echo "$files" | grep -q '^\.harness/orgs/' && [ "$c" -gt 0 ]; then
             echo "$TITLE" | grep -Eq '^promote: templates at [0-9a-f]{40}$' \
               || { echo "Template content may only change via the promotion pipeline (title: 'promote: templates at <sha>')"; exit 1; }
           fi

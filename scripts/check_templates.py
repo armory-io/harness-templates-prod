@@ -5,7 +5,8 @@
   classify --base REF    changed files must be a valid bugfix / minor / major
   stable   --base REF    a pipeline template stable move must keep inputs identical
 
-Identical copy of the sandbox repo script; production CI runs `lint`, `classify` and `stable`.
+Templates live at .harness/orgs/<org>/templates/<id>/<id>_vX.Y.yaml; Harness GitX registers them from there.
+A copy lives in harness-templates-prod (org InternalOps); keep the two in step.
 """
 import argparse
 import json
@@ -17,10 +18,11 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-TPL = ROOT / ".harness" / "templates"
+ORGS = ROOT / ".harness" / "orgs"
+ORG_OF = {"sandbox": "TemplateSandbox", "production": "InternalOps"}
 VERSION_RE = re.compile(r"^v(\d+)\.(\d+)$")
 FILE_RE = re.compile(r"^(?P<id>[a-z0-9_]+)_(?P<ver>v\d+\.\d+)\.yaml$")
-TYPE_DIR = {"Step": "step", "Stage": "stage", "StepGroup": "stepgroup", "Pipeline": "pipeline"}
+TYPE_KEY = {"Step": "step", "Stage": "stage", "StepGroup": "stepgroup", "Pipeline": "pipeline"}
 VAR_RE = re.compile(r"<\+variable\.account\.([A-Za-z0-9_]+)>")
 
 errors: list[str] = []
@@ -94,7 +96,7 @@ def structure(doc):
 
 
 def load_templates():
-    for f in sorted(TPL.glob("account/*/*/*.yaml")):
+    for f in sorted(ORGS.glob("*/templates/*/*.yaml")):
         yield f, yaml.safe_load(f.read_text())
 
 
@@ -120,11 +122,14 @@ def lint():
             err(rel, f"versionLabel {t.get('versionLabel')!r} is not vMAJOR.MINOR (no patch versions)")
         if (m["id"], m["ver"]) != (t["identifier"], t["versionLabel"]):
             err(rel, "file name does not match identifier/versionLabel")
-        if f.parent.parent.name != TYPE_DIR.get(t["type"]) or f.parent.name != t["identifier"]:
-            err(rel, f"must live in account/{TYPE_DIR.get(t['type'])}/{t['identifier']}/")
-        for k in ("orgIdentifier", "projectIdentifier"):
-            if k in t:
-                err(rel, f"{k} set: account templates must be account scope")
+        if f.parent.name != t["identifier"]:
+            err(rel, f"must live in .harness/orgs/<org>/templates/{t['identifier']}/")
+        if t.get("orgIdentifier") != f.parent.parent.parent.name:
+            err(rel, f"orgIdentifier {t.get('orgIdentifier')!r} must equal the org folder {f.parent.parent.parent.name!r}")
+        if f.parent.parent.parent.name != ORG_OF[REPO_ACCOUNT]:
+            err(rel, f"this repo only holds org {ORG_OF[REPO_ACCOUNT]}")
+        if "projectIdentifier" in t:
+            err(rel, "projectIdentifier set: templates must be org scope")
         text = f.read_text()
         for ref in re.findall(r"\b(?:org|project)\.[A-Za-z0-9_]+", text):
             err(rel, f"references {ref}: account templates may only reference account-scope objects")
@@ -164,19 +169,44 @@ def lint():
                     err("stable.yaml", f"{acct}.{ttype}.{ident} -> {ver} has no template file")
 
 
+def relocated(base, path, new):
+    """A file added here that already existed at the same name elsewhere in the base with identical content
+    (ignoring orgIdentifier) is a layout move, not a new version."""
+    names = git("ls-tree", "-r", "--name-only", base, "--", ".harness").splitlines()
+    strip = lambda d: {**d, "template": {k: v for k, v in d["template"].items() if k != "orgIdentifier"}}  # noqa: E731
+    return any(Path(n).name == Path(path).name and n != path and (old := git_show(base, n))
+               and strip(old) == strip(new) for n in names)
+
+
 # ---------------------------------------------------------------- classify
 def classify(base):
     required = {}
-    for line in git("diff", "--name-status", "--no-renames", f"{base}...HEAD", "--", ".harness/templates").splitlines():
+    for line in git("diff", "--name-status", "--no-renames", f"{base}...HEAD", "--", ".harness/orgs").splitlines():
         status, path = line.split("\t")
         m = FILE_RE.match(Path(path).name)
         if not m:
             continue
         if status == "D":
-            err(path, "versions are never deleted before end of life; use the retirement process")
+            # Retirement: only the sandbox repo may delete, and only a version that never reached production
+            # (not pinned in the base stable.yaml production section). The prod repo never deletes versions.
+            ident, ver = m["id"], m["ver"]
+            gone = git_show(base, path) or {}
+            tkey = TYPE_KEY.get(gone.get("template", {}).get("type"))
+            pinned = ((git_show(base, "stable.yaml") or {}).get("production", {}).get("account", {})
+                      .get(tkey, {}).get(ident)) == ver
+            if REPO_ACCOUNT == "sandbox" and not pinned:
+                print(f"{path}: retire (never reached production)")
+            elif REPO_ACCOUNT == "sandbox":
+                err(path, "pinned in production stable.yaml: a version that reached production is never deleted "
+                          "before end of life")
+            else:
+                err(path, "versions are never deleted from the production repo before end of life")
             continue
         new = yaml.safe_load((ROOT / path).read_text())
         ttype, ident, ver = new["template"]["type"], m["id"], m["ver"]
+        if status == "A" and relocated(base, path, new):
+            print(f"{path}: relocation (same content as before the layout move)")
+            continue
         if status == "M":
             old = git_show(base, path)
             kind = "bugfix"
@@ -228,8 +258,13 @@ def stable(base):
             prev = old.get(acct, {}).get("account", {}).get("pipeline", {}).get(ident)
             if prev in (None, ver):
                 continue
-            f = lambda v: TPL / "account" / "pipeline" / ident / f"{ident}_{v}.yaml"  # noqa: E731
-            if inputs_sig(yaml.safe_load(f(prev).read_text())) != inputs_sig(yaml.safe_load(f(ver).read_text())):
+            rel = lambda v: f".harness/orgs/{ORG_OF[REPO_ACCOUNT]}/templates/{ident}/{ident}_{v}.yaml"  # noqa: E731
+            # the previous version is read from the base: it may have been retired in this PR
+            old_doc = yaml.safe_load((ROOT / rel(prev)).read_text()) if (ROOT / rel(prev)).exists() \
+                else git_show(base, rel(prev))
+            if old_doc is None:
+                err("stable.yaml", f"{acct}: {ident} {prev} -> {ver}: cannot find the previous version to compare")
+            elif inputs_sig(old_doc) != inputs_sig(yaml.safe_load((ROOT / rel(ver)).read_text())):
                 err("stable.yaml", f"{acct}: {ident} {prev} -> {ver} changes inputs; stable may only move to "
                                    "identical inputs")
             else:

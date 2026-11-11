@@ -1,5 +1,5 @@
 # Runs in Harness project InternalOps/Template_Promotion_Management when a PR merges to main of this repo
-# (push trigger, see .harness/triggers). Registers new/changed org-scope templates and applies stable.yaml.
+# (push trigger, see .harness/triggers). Applies stable.yaml; Harness GitX registers the templates.
 # No tags: the merge commit SHA is the release identifier. Org, repo, version and secret ids are UPPER_CASE account
 # variables (harness-account-iacm); the codebase connector is a literal (see pr-validate-prod.yaml).
 pipeline:
@@ -24,27 +24,6 @@ pipeline:
           runtime: { type: Cloud, spec: {} }
           execution:
             steps:
-              - step:
-                  type: Run
-                  name: Register Templates
-                  identifier: Register_Templates
-                  spec:
-                    shell: Bash
-                    envVariables:
-                      TF_VAR_account_id: <+account.identifier>
-                      TF_VAR_org_id: <+variable.account.TEMPLATE_ORG>
-                      TF_VAR_repo: <+variable.account.TEMPLATES_PROD_REPO>
-                      TF_VAR_connector_ref: <+variable.account.GITHUB_CONNECTOR_ID>
-                      TF_VAR_branch: main
-                      TF_VAR_api_key: <+secrets.getValue(<+variable.account.PUBLISH_KEY_SECRET_ID>)>
-                      TERRAFORM_VERSION: <+variable.account.TERRAFORM_VERSION>
-                    command: |
-                      set -euo pipefail
-                      curl -fsSL -o /tmp/tf.zip "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
-                      unzip -q -o /tmp/tf.zip -d /tmp && sudo mv /tmp/terraform /usr/local/bin/terraform 2>/dev/null || mv /tmp/terraform /usr/local/bin/terraform
-                      cd register
-                      terraform init -input=false
-                      terraform apply -input=false -auto-approve
               - step:
                   type: Run
                   name: Apply Stable
