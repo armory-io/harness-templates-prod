@@ -16,6 +16,11 @@ variable "api_key" {
   type      = string
   sensitive = true
 }
+variable "org_id" {
+  type        = string
+  default     = ""
+  description = "Org identifier for org-scope templates; empty means account scope"
+}
 variable "repo" { type = string }
 variable "connector_ref" { type = string }
 variable "branch" {
@@ -44,6 +49,7 @@ locals {
 resource "harness_platform_template" "this" {
   for_each   = local.templates
   identifier = each.value.identifier
+  org_id     = var.org_id != "" ? var.org_id : null
   name       = each.value.identifier
   version    = each.value.version
 
