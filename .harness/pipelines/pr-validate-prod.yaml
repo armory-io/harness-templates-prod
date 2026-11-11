@@ -14,6 +14,12 @@ pipeline:
         connectorRef: account.HarnessArmoryIoGithubConnector
         repoName: harness-templates-prod
         build: <+input>
+  variables:
+    # The Agent step needs an agent image pull path and an Anthropic API key secret, neither configured yet.
+    # Until then it stays off so PRs do not carry a failing check.
+    - name: ENABLE_AI_REVIEW
+      type: String
+      value: <+input>.default(false).allowedValues(true,false)
   stages:
     - stage:
         name: Validate
@@ -108,6 +114,9 @@ pipeline:
         name: AI Review
         identifier: AI_Review
         type: CI
+        when:
+          pipelineStatus: Success
+          condition: <+pipeline.variables.ENABLE_AI_REVIEW> == "true"
         spec:
           cloneCodebase: true
           platform: { os: Linux, arch: Amd64 }
