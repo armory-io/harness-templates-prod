@@ -186,6 +186,7 @@ pipeline:
                     envVariables:
                       VALIDATE: <+pipeline.stages.Validate.status>
                       PLAN: <+pipeline.stages.Plan.status>
+                      AI_REVIEW: <+pipeline.stages.AI_Review.status>
                       APP_ID: <+pipeline.variables.GITHUB_APP_ID>
                       INSTALLATION_ID: <+pipeline.variables.GITHUB_APP_INSTALLATION_ID>
                       APP_KEY: <+secrets.getValue("account.harness-armoryio-githubconnector")>
@@ -194,11 +195,17 @@ pipeline:
                       EXEC_URL: <+pipeline.executionUrl>
                     command: |
                       set -u
-                      echo "Validate=$VALIDATE Plan=$PLAN" | tee gate.txt
+                      echo "Validate=$VALIDATE Plan=$PLAN AI_Review=$AI_REVIEW" | tee gate.txt
                       rc=0
                       for s in "$VALIDATE" "$PLAN"; do
                         case "$s" in SUCCEEDED|SUCCESS) ;; *) rc=1 ;; esac
                       done
+                      # AI review is a soft requirement: it is reported, never blocks.
+                      case "$AI_REVIEW" in
+                        SUCCEEDED|SUCCESS) ;;
+                        SKIPPED) echo "NOTE AI review was skipped." | tee -a gate.txt ;;
+                        *) echo "WARNING AI review did not succeed ($AI_REVIEW). Not blocking; check the AI review section." | tee -a gate.txt ;;
+                      esac
                       [ $rc -eq 0 ] && st=SUCCEEDED || st=FAILED
                       SECTION=gate STATUS=$st BODY_FILE=gate.txt python3 scripts/pr_comment.py
                       [ $rc -eq 0 ] || { echo "validation did not succeed" >&2; exit 1; }
