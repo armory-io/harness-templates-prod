@@ -173,7 +173,19 @@ def classify(base):
         if not m:
             continue
         if status == "D":
-            err(path, "versions are never deleted before end of life; use the retirement process")
+            # Retirement: only the sandbox repo may delete, and only a version that never reached production
+            # (not pinned in the base stable.yaml production section). The prod repo never deletes versions.
+            ident, ver = m["id"], m["ver"]
+            tdir = Path(path).parts[-3]
+            pinned = ((git_show(base, "stable.yaml") or {}).get("production", {}).get("account", {})
+                      .get(tdir, {}).get(ident)) == ver
+            if REPO_ACCOUNT == "sandbox" and not pinned:
+                print(f"{path}: retire (never reached production)")
+            elif REPO_ACCOUNT == "sandbox":
+                err(path, "pinned in production stable.yaml: a version that reached production is never deleted "
+                          "before end of life")
+            else:
+                err(path, "versions are never deleted from the production repo before end of life")
             continue
         new = yaml.safe_load((ROOT / path).read_text())
         ttype, ident, ver = new["template"]["type"], m["id"], m["ver"]
