@@ -1,112 +1,123 @@
-# Runs in Harness project InternalOps/Template_Promotion_Management on every PR to main of this repo.
-# Validates (lint, stable, one-change, title), plans the org-scope register, and runs the AI review.
-# Connector, repo, org and secret ids are UPPER_CASE account variables (set by harness-account-iacm).
+# Runs in Harness project InternalOps/Template_Promotion_Management on every PR to main of this repo
+# (webhook trigger, see .harness/triggers). Validates (lint, stable, one-change, title), plans the org-scope
+# register, then runs the AI plan explanation and PR review.
+# Org, repo, version and secret ids are UPPER_CASE account variables (harness-account-iacm); the codebase connector
+# is a literal because connectorRef on a remote pipeline and its trigger cannot be an expression.
 pipeline:
-  id: pr_validate_prod
   name: PR Validate Prod Templates
-  clone:
-    connector: <+variable.account.GITHUB_CONNECTOR_ID>
-    repo: <+variable.account.TEMPLATES_PROD_REPO>
-    strategy: merge
-    depth: 0
-  on:
-    - pull_request:
-        branches: [main]
-  env:
-    TF_VAR_account_id: <+account.identifier>
-    TF_VAR_org_id: <+variable.account.TEMPLATE_ORG>
-    TF_VAR_repo: <+variable.account.TEMPLATES_PROD_REPO>
-    TF_VAR_connector_ref: <+variable.account.GITHUB_CONNECTOR_ID>
+  identifier: pr_validate_prod
+  projectIdentifier: Template_Promotion_Management
+  orgIdentifier: InternalOps
+  properties:
+    ci:
+      codebase:
+        connectorRef: account.HarnessArmoryIoGithubConnector
+        repoName: harness-templates-prod
+        build: <+input>
   stages:
-    - id: validate
-      name: validate
-      runtime: cloud
-      steps:
-        - id: lint
-          name: Lint
-          run:
-            container:
-              image: python:3.12-slim
-            shell: sh
-            script: |-
-              pip install -q pyyaml
-              python scripts/check_templates.py lint
-        - id: stable
-          name: Stable moves keep inputs
-          run:
-            container:
-              image: python:3.12-slim
-            shell: sh
-            script: |-
-              pip install -q pyyaml
-              python scripts/check_templates.py stable --base origin/<+trigger.targetBranch>
-        - id: one_change
-          name: One logical change per PR
-          run:
-            container:
-              image: alpine/git:latest
-            shell: sh
-            script: |-
-              base=origin/<+trigger.targetBranch>
-              t=$(git diff --name-only "$base...HEAD" -- .harness/templates | wc -l)
-              s=$(git diff --name-only "$base...HEAD" -- stable.yaml | wc -l)
-              if [ "$t" -gt 0 ] && [ "$s" -gt 0 ]; then
-                echo "templates and stable.yaml must not change in one PR"; exit 1
-              fi
-        - id: promotion_title
-          name: Promotion title
-          run:
-            container:
-              image: alpine:3
-            shell: sh
-            env:
-              PR_TITLE: <+trigger.prTitle>
-            script: |-
-              if git diff --name-only "origin/<+trigger.targetBranch>...HEAD" -- .harness/templates | grep -q .; then
-                echo "$PR_TITLE" | grep -Eq '^promote: templates at [0-9a-f]{40}$' \
-                  || { echo "template PRs must be titled 'promote: templates at <40-hex sha>'"; exit 1; }
-              fi
-    - id: plan
-      name: plan
-      needs: validate
-      runtime: cloud
-      steps:
-        - id: terraform_plan
-          name: Terraform plan (org scope)
-          run:
-            container:
-              image: hashicorp/terraform:<+variable.account.TERRAFORM_VERSION>
-            shell: sh
-            env:
-              TF_VAR_api_key: <+secrets.getValue(<+variable.account.PUBLISH_KEY_SECRET_ID>)>
-            script: |-
-              cd register
-              terraform init -input=false
-              terraform plan -input=false -no-color -out=tfplan | tee ../plan.txt
-    - id: review
-      name: review
-      needs: plan
-      runtime: cloud
-      steps:
-        - id: explain_plan
-          name: Explain plan
-          agent:
-            container:
-              image: harness/agent-cli:latest
-            max_turns: 10
-            rules:
-              - Read plan.txt; do not run terraform or modify files.
-              - Any destroy or replace of a template version is a finding.
-              - Keep the explanation under 25 lines of markdown.
-            task: Explain plan.txt for the reviewer. Write plan-summary.md.
-        - id: review_pr
-          name: Review PR
-          agent:
-            container:
-              image: harness/agent-cli:latest
-            max_turns: 20
-            rules:
-              - Review only the diff; do not modify files.
-              - Apply the Standard Practice version, stable and pin rules (see .harness/agents/template_pr_reviewer.yaml).
-              - End with APPROVE or REQUEST_CHANGES.
-            task: Review the pull request diff against origin/<+trigger.targetBranch>. Write review.md.
+    - stage:
+        name: Validate
+        identifier: Validate
+        type: CI
+        spec:
+          cloneCodebase: true
+          platform: { os: Linux, arch: Amd64 }
+          runtime: { type: Cloud, spec: {} }
+          execution:
+            steps:
+              - step:
+                  type: Run
+                  name: Lint
+                  identifier: Lint
+                  spec:
+                    shell: Bash
+                    command: |
+                      set -euo pipefail
+                      pip install --quiet pyyaml
+                      python3 scripts/check_templates.py lint
+              - step:
+                  type: Run
+                  name: Stable moves keep inputs
+                  identifier: Stable_Check
+                  spec:
+                    shell: Bash
+                    command: |
+                      set -euo pipefail
+                      git fetch --quiet origin "<+codebase.targetBranch>"
+                      pip install --quiet pyyaml
+                      python3 scripts/check_templates.py stable --base "origin/<+codebase.targetBranch>"
+              - step:
+                  type: Run
+                  name: One logical change per PR
+                  identifier: One_Change
+                  spec:
+                    shell: Bash
+                    command: |
+                      set -euo pipefail
+                      base="origin/<+codebase.targetBranch>"
+                      t=$(git diff --name-only "$base...HEAD" -- .harness/templates | wc -l)
+                      s=$(git diff --name-only "$base...HEAD" -- stable.yaml | wc -l)
+                      if [ "$t" -gt 0 ] && [ "$s" -gt 0 ]; then
+                        echo "templates and stable.yaml must not change in one PR" >&2; exit 1
+                      fi
+              - step:
+                  type: Run
+                  name: Promotion title
+                  identifier: Promotion_Title
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      PR_TITLE: <+codebase.prTitle>
+                    command: |
+                      set -euo pipefail
+                      if git diff --name-only "origin/<+codebase.targetBranch>...HEAD" -- .harness/templates | grep -q .; then
+                        echo "$PR_TITLE" | grep -Eq '^promote: templates at [0-9a-f]{40}$' \
+                          || { echo "template PRs must be titled 'promote: templates at <40-hex sha>'" >&2; exit 1; }
+                      fi
+    - stage:
+        name: Plan
+        identifier: Plan
+        type: CI
+        spec:
+          cloneCodebase: true
+          platform: { os: Linux, arch: Amd64 }
+          runtime: { type: Cloud, spec: {} }
+          execution:
+            steps:
+              - step:
+                  type: Run
+                  name: Terraform plan (org scope)
+                  identifier: Terraform_Plan
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      TF_VAR_account_id: <+account.identifier>
+                      TF_VAR_org_id: <+variable.account.TEMPLATE_ORG>
+                      TF_VAR_repo: <+variable.account.TEMPLATES_PROD_REPO>
+                      TF_VAR_connector_ref: <+variable.account.GITHUB_CONNECTOR_ID>
+                      TF_VAR_api_key: <+secrets.getValue(<+variable.account.PUBLISH_KEY_SECRET_ID>)>
+                      TERRAFORM_VERSION: <+variable.account.TERRAFORM_VERSION>
+                    command: |
+                      set -euo pipefail
+                      curl -fsSL -o /tmp/tf.zip "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+                      unzip -q -o /tmp/tf.zip -d /tmp && sudo mv /tmp/terraform /usr/local/bin/terraform 2>/dev/null || mv /tmp/terraform /usr/local/bin/terraform
+                      cd register
+                      terraform init -input=false
+                      terraform plan -input=false -no-color | tee ../plan.txt
+    - stage:
+        name: AI Review
+        identifier: AI_Review
+        type: CI
+        spec:
+          cloneCodebase: true
+          platform: { os: Linux, arch: Amd64 }
+          runtime: { type: Cloud, spec: {} }
+          execution:
+            steps:
+              - step:
+                  type: Agent
+                  name: Review PR
+                  identifier: Review_PR
+                  spec:
+                    agentName: template_pr_reviewer@1.0.0
+                    agentSettings: ""

@@ -1,52 +1,62 @@
-# Runs in Harness project InternalOps/Template_Promotion_Management when a PR merges to main of this repo.
-# Registers new/changed org-scope templates, applies stable.yaml. No tags: the merge commit SHA is the release identifier.
-# Connector, repo, org and secret ids are UPPER_CASE account variables (set by harness-account-iacm).
+# Runs in Harness project InternalOps/Template_Promotion_Management when a PR merges to main of this repo
+# (push trigger, see .harness/triggers). Registers new/changed org-scope templates and applies stable.yaml.
+# No tags: the merge commit SHA is the release identifier. Org, repo, version and secret ids are UPPER_CASE account
+# variables (harness-account-iacm); the codebase connector is a literal (see pr-validate-prod.yaml).
 pipeline:
-  id: publish_production
   name: Publish Templates Production
-  clone:
-    connector: <+variable.account.GITHUB_CONNECTOR_ID>
-    repo: <+variable.account.TEMPLATES_PROD_REPO>
-    ref:
-      name: main
-      type: branch
-  on:
-    - push:
-        branches: [main]
-  env:
-    TF_VAR_account_id: <+account.identifier>
-    TF_VAR_org_id: <+variable.account.TEMPLATE_ORG>
-    TF_VAR_repo: <+variable.account.TEMPLATES_PROD_REPO>
-    TF_VAR_connector_ref: <+variable.account.GITHUB_CONNECTOR_ID>
-    TF_VAR_branch: main
+  identifier: publish_production
+  projectIdentifier: Template_Promotion_Management
+  orgIdentifier: InternalOps
+  properties:
+    ci:
+      codebase:
+        connectorRef: account.HarnessArmoryIoGithubConnector
+        repoName: harness-templates-prod
+        build: <+input>
   stages:
-    - id: publish
-      name: publish
-      runtime: cloud
-      steps:
-        - id: register_templates
-          name: Register Templates
-          run:
-            container:
-              image: hashicorp/terraform:<+variable.account.TERRAFORM_VERSION>
-            shell: sh
-            env:
-              TF_VAR_api_key: <+secrets.getValue(<+variable.account.PUBLISH_KEY_SECRET_ID>)>
-            script: |-
-              cd register
-              terraform init -input=false
-              terraform apply -input=false -auto-approve
-        - id: apply_stable
-          name: Apply Stable
-          run:
-            container:
-              image: mikefarah/yq:latest
-            shell: sh
-            env:
-              HARNESS_API_KEY: <+secrets.getValue(<+variable.account.PUBLISH_KEY_SECRET_ID>)>
-              ACCOUNT: <+account.identifier>
-              TEMPLATE_ORG: <+variable.account.TEMPLATE_ORG>
-              GIT_SHA: <+codebase.commitSha>
-            script: |-
-              apk add --no-cache curl bash
-              scripts/set_stable.sh production stable.yaml
+    - stage:
+        name: Publish
+        identifier: Publish
+        type: CI
+        spec:
+          cloneCodebase: true
+          platform: { os: Linux, arch: Amd64 }
+          runtime: { type: Cloud, spec: {} }
+          execution:
+            steps:
+              - step:
+                  type: Run
+                  name: Register Templates
+                  identifier: Register_Templates
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      TF_VAR_account_id: <+account.identifier>
+                      TF_VAR_org_id: <+variable.account.TEMPLATE_ORG>
+                      TF_VAR_repo: <+variable.account.TEMPLATES_PROD_REPO>
+                      TF_VAR_connector_ref: <+variable.account.GITHUB_CONNECTOR_ID>
+                      TF_VAR_branch: main
+                      TF_VAR_api_key: <+secrets.getValue(<+variable.account.PUBLISH_KEY_SECRET_ID>)>
+                      TERRAFORM_VERSION: <+variable.account.TERRAFORM_VERSION>
+                    command: |
+                      set -euo pipefail
+                      curl -fsSL -o /tmp/tf.zip "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+                      unzip -q -o /tmp/tf.zip -d /tmp && sudo mv /tmp/terraform /usr/local/bin/terraform 2>/dev/null || mv /tmp/terraform /usr/local/bin/terraform
+                      cd register
+                      terraform init -input=false
+                      terraform apply -input=false -auto-approve
+              - step:
+                  type: Run
+                  name: Apply Stable
+                  identifier: Apply_Stable
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      HARNESS_API_KEY: <+secrets.getValue(<+variable.account.PUBLISH_KEY_SECRET_ID>)>
+                      ACCOUNT: <+account.identifier>
+                      TEMPLATE_ORG: <+variable.account.TEMPLATE_ORG>
+                      GIT_SHA: <+codebase.commitSha>
+                    command: |
+                      set -euo pipefail
+                      command -v yq >/dev/null || { curl -fsSL -o /tmp/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 && chmod +x /tmp/yq && (sudo mv /tmp/yq /usr/local/bin/yq 2>/dev/null || mv /tmp/yq /usr/local/bin/yq); }
+                      scripts/set_stable.sh production stable.yaml
