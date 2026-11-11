@@ -14,4 +14,4 @@ template:
       envVariables:
         SEVERITY: <+input>.default(HIGH).allowedValues(HIGH,CRITICAL)
       command: |
-        trivy fs --exit-code 1 --severity "$SEVERITY" .
+        trivy fs --no-progress --exit-code 1 --severity "$SEVERITY" .
