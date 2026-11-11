@@ -61,6 +61,7 @@ pipeline:
                       rc=0
                       {
                         echo "== lint"; python3 scripts/check_templates.py lint || rc=1
+                        echo "== classify (bugfix / minor / major)"; python3 scripts/check_templates.py classify --base "$base" || rc=1
                         echo "== stable moves keep inputs"; python3 scripts/check_templates.py stable --base "$base" || rc=1
                         echo "== one logical change per PR"
                         t=$(git diff --name-only "$base...HEAD" -- .harness/templates | wc -l)
