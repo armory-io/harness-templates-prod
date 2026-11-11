@@ -86,7 +86,7 @@ pipeline:
             steps:
               - step:
                   type: Run
-                  name: Terraform plan (org scope)
+                  name: Terraform plan org scope
                   identifier: Terraform_Plan
                   spec:
                     shell: Bash
@@ -121,3 +121,31 @@ pipeline:
                   spec:
                     agentName: template_pr_reviewer@1.0.0
                     agentSettings: ""
+    - stage:
+        name: Gate
+        identifier: Gate
+        description: Single status for branch protection. Runs even when earlier stages fail, because Harness reports skipped stages to GitHub as passing.
+        type: CI
+        when:
+          pipelineStatus: All
+        spec:
+          cloneCodebase: false
+          platform: { os: Linux, arch: Amd64 }
+          runtime: { type: Cloud, spec: {} }
+          execution:
+            steps:
+              - step:
+                  type: Run
+                  name: Require validate and plan
+                  identifier: Require_Validate_And_Plan
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      VALIDATE: <+pipeline.stages.Validate.status>
+                      PLAN: <+pipeline.stages.Plan.status>
+                    command: |
+                      set -u
+                      echo "Validate=$VALIDATE Plan=$PLAN"
+                      for s in "$VALIDATE" "$PLAN"; do
+                        case "$s" in SUCCEEDED|SUCCESS) ;; *) echo "validation did not succeed" >&2; exit 1 ;; esac
+                      done
