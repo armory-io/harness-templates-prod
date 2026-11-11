@@ -5,7 +5,7 @@
   classify --base REF    changed files must be a valid bugfix / minor / major
   stable   --base REF    a pipeline template stable move must keep inputs identical
 
-Identical copy of the sandbox repo script; production CI only runs `lint` and `stable`.
+Identical copy of the sandbox repo script; production CI runs `lint`, `classify` and `stable`.
 """
 import argparse
 import json
@@ -74,6 +74,17 @@ def skeleton(doc):
 def pins(doc):
     return sorted((n["templateRef"], n.get("versionLabel")) for _, n in walk(doc["template"]["spec"])
                   if isinstance(n, dict) and "templateRef" in n)
+
+
+def without_pin_versions(doc):
+    """The template spec with every downstream pin's versionLabel blanked: what must stay identical in a MINOR."""
+    def strip(n):
+        if isinstance(n, dict):
+            return {k: (None if k == "versionLabel" and "templateRef" in n else strip(v)) for k, v in n.items()}
+        if isinstance(n, list):
+            return [strip(v) for v in n]
+        return n
+    return strip(doc["template"]["spec"])
 
 
 def structure(doc):
@@ -187,6 +198,11 @@ def classify(base):
                     err(path, "minor changed inputs: inputs may only change in a MAJOR")
                 if skeleton(old) != skeleton(new):
                     err(path, "minor changed step/stage structure: that is a MAJOR")
+                if pins(old) == pins(new):
+                    err(path, "a MINOR is only a downstream pin bump and no pin changed: a content change is a "
+                              "bugfix, edit the existing version file in place")
+                elif without_pin_versions(old) != without_pin_versions(new):
+                    err(path, "minor changed more than downstream pin versions: that is a bugfix or a MAJOR")
             else:
                 kind = "major"
                 if ttype == "Pipeline":

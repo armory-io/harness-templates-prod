@@ -67,14 +67,22 @@ def main():
 
     token = call("POST", f"{API}/app/installations/{inst}/access_tokens", app_jwt(app_id, key))["token"]
     ok = status in ("SUCCEEDED", "SUCCESS")
-    icon = "✅" if ok else "❌"
-    block = f"{icon} **{dict(ORDER)[section]}**: {'passed' if ok else 'FAILED'}"
-    if text:
-        block += f"\n\n<details{'' if ok else ' open'}><summary>Output</summary>\n\n```\n{trim(text)}\n```\n\n</details>"
 
     comments = call("GET", f"{API}/repos/{repo}/issues/{pr}/comments?per_page=100", token)
     mine = next((c for c in comments if MARK in c["body"]), None)
     parts = sections(mine["body"]) if mine else {}
+
+    # The AI review is a soft requirement, so the gate passes. Surface a negative verdict here so a green gate
+    # never hides it.
+    warn = section == "gate" and parts.get("review", "").startswith("\u274c")
+    if warn:
+        text += "\nWARNING AI review requested changes. Not blocking (soft requirement); see the AI review section."
+    icon = "\u2705" if ok else "\u274c"
+    block = f"{icon} **{dict(ORDER)[section]}**: {'passed' if ok else 'FAILED'}"
+    if warn:
+        block += " (with an AI review warning)"
+    if text:
+        block += f"\n\n<details{'' if ok and not warn else ' open'}><summary>Output</summary>\n\n```\n{trim(text)}\n```\n\n</details>"
     parts[section] = block
 
     body = f"{MARK}\n## Template validation\n\n"
