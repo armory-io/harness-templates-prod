@@ -18,3 +18,5 @@ variables/required.yaml          copy of the account variable contract
 ```
 Production CI runs only `lint` and the `stable` check, plus two guard rails: template changes must be a promotion
 PR, and a PR may not change templates and `stable.yaml` together.
+
+<!-- harness ci smoke test -->
