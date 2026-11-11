@@ -1,0 +1,17 @@
+template:
+  name: run_security_scan
+  identifier: run_security_scan
+  versionLabel: v1.3
+  type: Step
+  description: Filesystem vulnerability scan. Tool version comes from an account variable, never a literal.
+  spec:
+    type: Run
+    timeout: 10m
+    spec:
+      connectorRef: account.dockerhub
+      image: aquasec/trivy:<+variable.account.trivy_version>
+      shell: Sh
+      envVariables:
+        SEVERITY: <+input>.default(HIGH).allowedValues(HIGH,CRITICAL)
+      command: |
+        trivy fs --no-progress --exit-code 1 --severity "$SEVERITY" .
