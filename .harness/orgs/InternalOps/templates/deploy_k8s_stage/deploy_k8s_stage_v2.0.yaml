@@ -4,7 +4,7 @@ template:
   versionLabel: v2.0
   type: Stage
   orgIdentifier: InternalOps
-  description: Kubernetes rolling deploy preceded by a security scan. Service and environment are runtime inputs.
+  description: Kubernetes rolling deploy preceded by a security scan. I want this to go to prod implicitly!
   spec:
     type: Deployment
     spec:
@@ -13,7 +13,7 @@ template:
         serviceRef: <+input>
       environment:
         environmentRef: <+input>
-        deployToAll: false
+        deployToAll: true
         infrastructureDefinitions: <+input>
       execution:
         steps:

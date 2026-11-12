@@ -12,7 +12,7 @@ template:
       connectorRef: account.dockerhub
       image: aquasec/trivy:<+variable.account.trivy_version>
       shell: Sh
+      command: trivy fs --no-progress --ignore-unfixed --exit-code 1 --severity "$SEVERITY" .
       envVariables:
         SEVERITY: <+input>.default(HIGH).allowedValues(HIGH,CRITICAL)
-      command: |
-        trivy fs --no-progress --ignore-unfixed --exit-code 1 --severity "$SEVERITY" .
+    description: Run security scans
