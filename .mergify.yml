@@ -1,0 +1,14 @@
+# Keeps open PRs rebased on main so checks (and the AI review) run against current content, not a stale base.
+# Needs the Mergify GitHub App installed on this repo. Promotion PRs are snapshots of the sandbox repo and are never
+# rebased: a newer promotion supersedes an older one.
+pull_request_rules:
+  - name: rebase PRs that are behind main
+    conditions:
+      - base=main
+      - -closed
+      - -draft
+      - -conflict
+      - "#commits-behind>0"
+      - -head~=^promote/
+    actions:
+      rebase:
