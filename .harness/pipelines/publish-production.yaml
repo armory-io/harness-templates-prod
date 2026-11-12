@@ -13,6 +13,17 @@ pipeline:
         connectorRef: account.HarnessArmoryIoGithubConnector
         repoName: harness-templates-prod
         build: <+input>
+  variables:
+    # GitHub App used to report back on the sandbox PR (see scripts/promotion_status.py)
+    - name: GITHUB_APP_ID
+      type: String
+      value: "5688774"
+    - name: GITHUB_APP_INSTALLATION_ID
+      type: String
+      value: "180662858"
+    - name: SANDBOX_REPO
+      type: String
+      value: armory-io/harness-templates-sandbox
   stages:
     - stage:
         name: Publish
@@ -39,3 +50,24 @@ pipeline:
                       set -euo pipefail
                       command -v yq >/dev/null || { curl -fsSL -o /tmp/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 && chmod +x /tmp/yq && (sudo mv /tmp/yq /usr/local/bin/yq 2>/dev/null || mv /tmp/yq /usr/local/bin/yq); }
                       scripts/set_stable.sh production stable.yaml
+              - step:
+                  type: Run
+                  name: Report to sandbox PR
+                  identifier: Report_to_Sandbox_PR
+                  when:
+                    stageStatus: All
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      APP_ID: <+pipeline.variables.GITHUB_APP_ID>
+                      INSTALLATION_ID: <+pipeline.variables.GITHUB_APP_INSTALLATION_ID>
+                      APP_KEY: <+secrets.getValue("account.harness-armoryio-githubconnector")>
+                      SANDBOX_REPO: <+pipeline.variables.SANDBOX_REPO>
+                      PROD_REPO: <+variable.account.TEMPLATES_PROD_REPO>
+                      PROD_SHA: <+codebase.commitSha>
+                      STATUS: <+execution.steps.Apply_Stable.status>
+                      EXEC_URL: <+pipeline.executionUrl>
+                    command: |
+                      set -uo pipefail
+                      # A promotion merge reports back on the sandbox PR that started it; other merges are ignored.
+                      python3 scripts/promotion_status.py released
