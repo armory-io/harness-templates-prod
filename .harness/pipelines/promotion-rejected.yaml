@@ -1,0 +1,62 @@
+# Runs in Harness project InternalOps/Template_Promotion_Management when a promotion PR in this repo is closed
+# without merging (webhook trigger on pull_request closed, merged == false, title `promote: ...`).
+# Opens a revert PR (or an issue when the revert conflicts) in the sandbox repo for each sandbox change in the
+# rejected promotion, so sandbox main does not keep and re-promote a change production rejected. While one is open
+# the sandbox promote pipeline refuses to open a new promotion (scripts/promotion_hold.py there).
+# Always runs scripts from main of this repo, never from the PR.
+pipeline:
+  name: Promotion Rejected
+  identifier: promotion_rejected
+  projectIdentifier: Template_Promotion_Management
+  orgIdentifier: InternalOps
+  properties:
+    ci:
+      codebase:
+        connectorRef: account.HarnessArmoryIoGithubConnector
+        repoName: harness-templates-prod
+        build:
+          type: branch
+          spec:
+            branch: main
+  variables:
+    - name: PR_NUMBER
+      type: String
+      description: The closed promotion PR in this repo
+      value: <+input>
+    - name: GITHUB_APP_ID
+      type: String
+      value: "5688774"
+    - name: GITHUB_APP_INSTALLATION_ID
+      type: String
+      value: "180662858"
+    - name: SANDBOX_REPO
+      type: String
+      value: armory-io/harness-templates-sandbox
+  stages:
+    - stage:
+        name: Revert in sandbox
+        identifier: Revert_in_Sandbox
+        type: CI
+        spec:
+          cloneCodebase: true
+          platform: { os: Linux, arch: Amd64 }
+          runtime: { type: Cloud, spec: {} }
+          execution:
+            steps:
+              - step:
+                  type: Run
+                  name: Open sandbox reverts
+                  identifier: Open_Sandbox_Reverts
+                  spec:
+                    shell: Bash
+                    envVariables:
+                      APP_ID: <+pipeline.variables.GITHUB_APP_ID>
+                      INSTALLATION_ID: <+pipeline.variables.GITHUB_APP_INSTALLATION_ID>
+                      APP_KEY: <+secrets.getValue("account.harness-armoryio-githubconnector")>
+                      SANDBOX_REPO: <+pipeline.variables.SANDBOX_REPO>
+                      PROD_REPO: <+variable.account.TEMPLATES_PROD_REPO>
+                      PR_NUMBER: <+pipeline.variables.PR_NUMBER>
+                      EXEC_URL: <+pipeline.executionUrl>
+                    command: |
+                      set -euo pipefail
+                      python3 scripts/handle_rejection.py
