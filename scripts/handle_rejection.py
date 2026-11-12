@@ -5,7 +5,8 @@ was in it, so sandbox main does not keep (and re-promote) a change production re
 A promotion PR is a snapshot of sandbox main at a SHA (title `promote: templates at <sha>`). The changes in it are
 the first-parent commits on sandbox main after the previous merged promotion up to that SHA. For each one
 (newest first) this opens a `rejected-promotion-revert` PR (or an issue when the revert conflicts) and comments on the
-original sandbox PR. While any such PR/issue is open the promote pipeline refuses to open a new promotion
+original sandbox PR. A promotion PR labelled `superseded` is being closed to tidy up, not rejected, and is ignored.
+While any such PR/issue is open the promote pipeline refuses to open a new promotion
 (scripts/promotion_hold.py in the sandbox repo); closing it without merging is the override.
 
 Env: APP_ID, INSTALLATION_ID, APP_KEY, SANDBOX_REPO, PROD_REPO (owner/name), PR_NUMBER (the closed promotion PR),
@@ -65,6 +66,9 @@ def main():
     m = TITLE_RE.match(pr["title"])
     if pr["merged_at"] or pr["state"] != "closed" or not m:
         print("not a rejected promotion PR, nothing to do")
+        return
+    if any(l["name"] == "superseded" for l in pr.get("labels", [])):
+        print("labelled superseded: closed to tidy up, not a rejection")
         return
     sha = m[1]
     history = promos(token, prod)
