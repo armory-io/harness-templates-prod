@@ -1,0 +1,9 @@
+# Who may promote into this repo, and which template identifiers each team owns. Account admins edit this
+# (CODEOWNERS); it is what `check_templates.py promotion` enforces on every promote/<team> PR.
+# Account-level template identifiers share one namespace, so every team except the one with an empty prefix must
+# prefix its identifiers. Keep in step with harness-account-iacm accounts/production/teams.yaml (check_contract.py).
+teams:
+  sandbox:
+    org: TemplateSandbox
+    prefix: ""                      # account admins' own templates: unprefixed, but never inside another team's prefix
+    source_repo: harness-templates-sandbox

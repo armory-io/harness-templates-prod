@@ -46,6 +46,7 @@ pipeline:
                     shell: Bash
                     envVariables:
                       PR_TITLE: <+codebase.prTitle>
+                      SOURCE_BRANCH: <+codebase.sourceBranch>
                       TARGET: <+codebase.targetBranch>
                       APP_ID: <+pipeline.variables.GITHUB_APP_ID>
                       INSTALLATION_ID: <+pipeline.variables.GITHUB_APP_INSTALLATION_ID>
@@ -67,6 +68,8 @@ pipeline:
                         t=$(git diff --name-only "$base...HEAD" -- .harness/orgs | wc -l)
                         s=$(git diff --name-only "$base...HEAD" -- stable.yaml | wc -l)
                         if [ "$t" -gt 0 ] && [ "$s" -gt 0 ]; then echo "FAIL templates and stable.yaml must not change in one PR"; rc=1; else echo ok; fi
+                        echo "== promotion owner (promote/<team> branch, team prefix, nothing else)"
+                        python3 scripts/check_templates.py promotion --base "$base" --branch "$SOURCE_BRANCH" || rc=1
                         echo "== promotion title"
                         # a pure layout move (every change classified as a relocation) is not a promotion
                         c=$(python3 scripts/check_templates.py classify --base "$base" | grep -Ec ': (bugfix|minor|major|retire)' || true)
