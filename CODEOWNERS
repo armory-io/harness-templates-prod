@@ -1,6 +1,9 @@
-# Production templates repo. Humans do not author here: content arrives from the sandbox repo by promotion PR.
-# Both approvals are required on a promotion PR: that is the release sign-off.
-/.harness/orgs/           @armory-io/platform-owners @armory-io/template-owners
+# Shared account templates repo. Humans do not author here: content arrives from team repos by promotion PR
+# (branch promote/<team>). The owning team has already reviewed it in its own repo before the promotion runs, so
+# the review here is the account-level release gate and belongs to one group. (A line naming two owners needs only
+# ONE of them to approve, so it is not a "both must sign" rule; do not write one expecting that.)
+/.harness/orgs/           @armory-io/platform-owners
+/teams.yaml               @armory-io/platform-owners
 /stable.yaml              @armory-io/platform-owners
 /variables/               @armory-io/platform-owners
 /scripts/                 @armory-io/platform-owners

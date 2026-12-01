@@ -4,9 +4,11 @@
   lint                   naming, version format, scope, plugin/image, variable and pin lint
   classify --base REF    changed files must be a valid bugfix / minor / major
   stable   --base REF    a pipeline template stable move must keep inputs identical
+  promotion --base REF --branch B   (account repo) a promote/<team> PR may only touch that team's templates
 
 Templates live at .harness/orgs/<org>/templates/<id>/<id>_vX.Y.yaml; Harness GitX registers them from there.
-A copy lives in harness-templates-prod (org InternalOps); keep the two in step.
+A copy lives in harness-templates-prod (org InternalOps) and in every team repo; keep them in step.
+A team repo carries team.yaml (team, org, prefix, target_org); the account repo carries teams.yaml (who may promote what).
 """
 import argparse
 import json
@@ -19,7 +21,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 ORGS = ROOT / ".harness" / "orgs"
-ORG_OF = {"sandbox": "TemplateSandbox", "production": "InternalOps"}
+TEAM = yaml.safe_load((ROOT / "team.yaml").read_text()) if (ROOT / "team.yaml").exists() else {}
+ORG_OF = {"sandbox": TEAM.get("org", "TemplateSandbox"), "production": TEAM.get("target_org", "InternalOps")}
+PREFIX = TEAM.get("prefix", "")
 VERSION_RE = re.compile(r"^v(\d+)\.(\d+)$")
 FILE_RE = re.compile(r"^(?P<id>[a-z0-9_]+)_(?P<ver>v\d+\.\d+)\.yaml$")
 TYPE_KEY = {"Step": "step", "Stage": "stage", "StepGroup": "stepgroup", "Pipeline": "pipeline"}
@@ -128,6 +132,8 @@ def lint():
             err(rel, f"orgIdentifier {t.get('orgIdentifier')!r} must equal the org folder {f.parent.parent.parent.name!r}")
         if f.parent.parent.parent.name != ORG_OF[REPO_ACCOUNT]:
             err(rel, f"this repo only holds org {ORG_OF[REPO_ACCOUNT]}")
+        if REPO_ACCOUNT == "sandbox" and not t["identifier"].startswith(PREFIX):
+            err(rel, f"identifier must start with this team's prefix {PREFIX!r} (account-level ids share one namespace)")
         if "projectIdentifier" in t:
             err(rel, "projectIdentifier set: templates must be org scope")
         text = f.read_text()
@@ -271,14 +277,53 @@ def stable(base):
                 print(f"stable.yaml: {acct} {ident} {prev} -> {ver} inputs identical")
 
 
+# ---------------------------------------------------------------- promotion (account repo)
+BRANCH_RE = re.compile(r"^(?:revert-\d+-)?promote/(?P<team>[a-z0-9][a-z0-9-]*)$")
+
+
+def promotion(base, branch):
+    """A PR that touches templates must come from promote/<team> (or a revert of one) and touch only that team's
+    prefix, under the account org. Nothing else (stable.yaml, teams.yaml, scripts) may change in it."""
+    changed = git("diff", "--name-only", "--no-renames", f"{base}...HEAD").splitlines()
+    tpl_root = f".harness/orgs/{ORG_OF['production']}/templates/"
+    touched = [c for c in changed if c.startswith(".harness/orgs/")]
+    if not touched:
+        print("no template changes, not a promotion")
+        return
+    teams = (yaml.safe_load((ROOT / "teams.yaml").read_text()) or {}).get("teams", {})
+    m = BRANCH_RE.match(branch or "")
+    if not m:
+        err(branch, "template changes must come from a promote/<team> branch (or a revert of one)")
+        return
+    team = teams.get(m["team"])
+    if team is None:
+        err("teams.yaml", f"team {m['team']!r} is not registered")
+        return
+    prefix = team.get("prefix", "")
+    others = [t["prefix"] for k, t in teams.items() if k != m["team"] and t.get("prefix")]
+    for c in changed:
+        if not c.startswith(tpl_root):
+            err(c, f"a promotion from {m['team']} may only change files under {tpl_root}")
+            continue
+        ident = c[len(tpl_root):].split("/", 1)[0]
+        if prefix and not ident.startswith(prefix):
+            err(c, f"{m['team']} may only promote identifiers starting with {prefix!r}")
+        elif not prefix and any(ident.startswith(o) for o in others):
+            err(c, f"identifier {ident!r} is inside another team's prefix")
+        else:
+            print(f"{c}: owned by {m['team']}")
+
+
 REPO_ACCOUNT = (ROOT / ".repo-account").read_text().strip() if (ROOT / ".repo-account").exists() else "sandbox"
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["lint", "classify", "stable"])
+    ap.add_argument("cmd", choices=["lint", "classify", "stable", "promotion"])
     ap.add_argument("--base", default="origin/main")
+    ap.add_argument("--branch", default="")
     a = ap.parse_args()
-    {"lint": lint, "classify": lambda: classify(a.base), "stable": lambda: stable(a.base)}[a.cmd]()
+    {"lint": lint, "classify": lambda: classify(a.base), "stable": lambda: stable(a.base),
+     "promotion": lambda: promotion(a.base, a.branch)}[a.cmd]()
     if errors:
         print("\n".join(f"FAIL {e}" for e in errors), file=sys.stderr)
         sys.exit(1)
