@@ -1,4 +1,4 @@
-# Source for Harness AI agent InternalOps/Template_Promotion_Management/template_pr_reviewer (created via API; keep in sync).
+# Source for Harness AI agent InternalOps/Template_Promotion_Management/template_pr_reviewer (v1.0.0, created via API; keep in sync). Superseded by template_pr_review; retire.
 agent:
   clone:
     depth: 50

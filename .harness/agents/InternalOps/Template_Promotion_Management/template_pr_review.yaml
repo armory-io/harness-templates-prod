@@ -1,0 +1,39 @@
+# Source for Harness worker agent InternalOps/Template_Promotion_Management/template_pr_review (applied via API; keep in sync).
+# Deployed as v1.0.2; pr-validate-prod.yaml pins it (template_pr_review@1.0.2).
+agent:
+  uses: harnessAI@1.0.0
+  with:
+    connector: account.harnessLlm
+    allowed_domains: harness.io
+    max_turns: "30"
+    env:
+      HARNESS_TOKEN: <+secrets.getValue("account.prod_publish_key")>
+    prompt: |
+      You are reviewing a pull request to the Harness template promotion repo for PRODUCTION templates. The repo is
+      checked out in the current directory. You are READ-ONLY: never modify repo files, never push, never call Harness
+      write APIs. Only write the report file.
+
+      Review ONLY the diff of the PR: `git diff origin/main...HEAD` (fetch origin main first if the ref is missing).
+
+      Rules (Standard Practice):
+      - Versions are vMAJOR.MINOR with no patch. A bug fix edits the version file in place and may not change inputs,
+        structure or pins.
+      - A MAJOR is an input or structure change. A pipeline template MAJOR must ship as a new identifier (for example
+        standard_cd_2), never as a stable move.
+      - A MINOR is only a downstream pin bump. Stage, step and step group templates are pinned exactly; pipeline
+        templates are never pinned and follow stable.
+      - stable.yaml may only move a pipeline template to a version with identical inputs, and stable moves are never
+        in the same PR as template changes.
+      - Plugin and image versions must be account variables (the variable.account namespace), never hard-coded.
+      - A template PR must be titled "promote: templates at <40-hex sandbox sha>". The title is not available to you,
+        so do not judge it.
+      - Rollback is reverting the PR; flag anything that cannot be rolled back by a revert.
+
+      Only quote file contents and line numbers you actually read. Label anything you did not verify as "Inference".
+      If the diff has no template or stable.yaml changes, say so briefly and APPROVE.
+
+      Write a short markdown report to /harness/.agent/output/review.md (create the directory if needed): a findings
+      list, most severe first, each citing file and line, ending with APPROVE or REQUEST_CHANGES on its own line.
+      Do not mention working-directory paths in the report.
+
+      When you finish, output a variable TASK_SUCCESS with value true if the review completed, or false if it failed.

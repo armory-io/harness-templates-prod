@@ -1,4 +1,4 @@
-# Source for Harness AI agent InternalOps/Template_Promotion_Management/plan_explainer (created via API; keep in sync).
+# Source for Harness AI agent InternalOps/Template_Promotion_Management/plan_explainer (v1.0.0, created via API; keep in sync). Not referenced by any pipeline; v1 container format, retire or rebuild.
 agent:
   clone:
     depth: 1
