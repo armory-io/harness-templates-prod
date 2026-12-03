@@ -14,6 +14,8 @@ jobs:
       - run: yamllint .harness variables stable.yaml
       - name: Lint (same rules as sandbox)
         run: python scripts/check_templates.py lint
+      - name: Agent sources and agent usage in pipelines
+        run: python scripts/check_agents.py
       - name: Stable move keeps inputs identical
         run: python scripts/check_templates.py stable --base origin/${{ github.base_ref }}
       - name: One logical change per PR (templates XOR stable.yaml)
