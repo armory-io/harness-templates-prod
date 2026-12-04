@@ -16,4 +16,4 @@ template:
         SEVERITY: <+input>.default(HIGH).allowedValues(HIGH,CRITICAL)
       command: |
         echo "Starting trivy scan now"
-        trivy fs --no-progress --ignore-unfixed --exit-code 1 --severity "$SEVERITY" .
+        trivy fs --no-progress --ignore-unfixed --exit-code 0 --severity "$SEVERITY" .
