@@ -1,0 +1,172 @@
+pipeline:
+  name: Customer Pipeline Failure Analysis v0
+  identifier: customer_pipeline_failure_analysis_v0
+  projectIdentifier: Account_Management
+  orgIdentifier: InternalOps
+  tags: {}
+  variables:
+    - name: notifySlack
+      type: String
+      description: Send the analysis to Slack ("true" or "false")
+      value: <+input>.default(true).allowedValues(true,false)
+    - name: slackWebhookSecret
+      type: String
+      description: Secret identifier holding the Slack incoming webhook URL
+      value: <+input>.default(account.SLACK_WEBHOOK_URL)
+    - name: notifyTeams
+      type: String
+      description: Send the analysis to Microsoft Teams ("true" or "false"). Untested; needs the Teams webhook secret.
+      value: <+input>.default(false).allowedValues(true,false)
+    - name: teamsWebhookSecret
+      type: String
+      description: Secret identifier holding the Teams Workflows webhook URL
+      value: <+input>.default(account.TEAMS_WEBHOOK_URL)
+  stages:
+    - stage:
+        name: Analyze Failures
+        identifier: analyze_failures
+        description: ""
+        type: CI
+        spec:
+          cloneCodebase: false
+          platform:
+            os: Linux
+            arch: Amd64
+          runtime:
+            type: Cloud
+            spec: {}
+          execution:
+            steps:
+              - step:
+                  type: Agent
+                  name: Failure Analyzer
+                  identifier: failure_analyzer
+                  spec:
+                    agentName: customer_pipeline_failure_analyzer@1.0.8
+                    agentSettings: ""
+                  timeout: 45m
+              - step:
+                  type: Run
+                  name: Publish Report
+                  identifier: publish_report
+                  spec:
+                    shell: Sh
+                    command: |-
+                      set -eu
+                      out="/harness/.agent/output"
+                      found=0
+                      for f in failure_analysis_report.md failure_clusters.csv fix_worklist.csv summary.json; do
+                        if [ -f "$out/$f" ]; then
+                          hcli artifact upload "$out/$f"
+                          found=1
+                        else
+                          echo "WARNING: missing $out/$f" >&2
+                        fi
+                      done
+                      if [ "$found" = "0" ]; then
+                        echo "No output files found under $out" >&2
+                      fi
+                  when:
+                    stageStatus: All
+              - step:
+                  type: Run
+                  name: Validate Outputs
+                  identifier: validate_outputs
+                  spec:
+                    shell: Sh
+                    command: |-
+                      set -u
+                      out="/harness/.agent/output"
+                      for f in failure_clusters.csv fix_worklist.csv; do
+                        if [ -f "$out/$f" ]; then
+                          echo "$f: $(($(wc -l < "$out/$f") - 1)) data rows"
+                        else
+                          echo "WARNING: $f not produced" >&2
+                        fi
+                      done
+                      if [ -f "$out/summary.json" ]; then
+                        jq -e . "$out/summary.json" > /dev/null || echo "WARNING: summary.json is not valid JSON" >&2
+                      else
+                        echo "WARNING: summary.json not produced" >&2
+                      fi
+                      ls "$out/notifications" 2> /dev/null || echo "WARNING: no notification messages produced" >&2
+                  when:
+                    stageStatus: All
+              - step:
+                  type: Run
+                  name: Notify Slack
+                  identifier: notify_slack
+                  spec:
+                    shell: Sh
+                    envVariables:
+                      SLACK_WEBHOOK_URL: <+secrets.getValue(<+pipeline.variables.slackWebhookSecret>)>
+                    command: |-
+                      set -u
+                      dir="/harness/.agent/output/notifications"
+                      if [ ! -d "$dir" ]; then
+                        echo "No notification messages to send" >&2
+                        exit 0
+                      fi
+                      for msg in "$dir"/*.txt; do
+                        [ -f "$msg" ] || continue
+                        payload=$(jq -Rs '{text: .}' < "$msg")
+                        code=$(curl --silent --show-error --retry 3 --output /dev/null \
+                          --write-out '%{http_code}' -X POST -H 'Content-Type: application/json' \
+                          --data "$payload" "$SLACK_WEBHOOK_URL") || code="curl_error"
+                        echo "slack_post_status=${code} file=$(basename "$msg")"
+                      done
+                  when:
+                    stageStatus: All
+                    condition: <+pipeline.variables.notifySlack> == "true"
+              - step:
+                  type: Run
+                  name: Notify Teams
+                  identifier: notify_teams
+                  spec:
+                    shell: Sh
+                    envVariables:
+                      TEAMS_WEBHOOK_URL: <+secrets.getValue(<+pipeline.variables.teamsWebhookSecret>)>
+                    command: |-
+                      set -u
+                      dir="/harness/.agent/output/notifications"
+                      if [ ! -d "$dir" ]; then
+                        echo "No notification messages to send" >&2
+                        exit 0
+                      fi
+                      for msg in "$dir"/*.txt; do
+                        [ -f "$msg" ] || continue
+                        # Teams Workflows webhook: Adaptive Card. Markdown needs blank lines between lines.
+                        payload=$(jq -Rs '{
+                          type: "message",
+                          attachments: [{
+                            contentType: "application/vnd.microsoft.card.adaptive",
+                            content: {
+                              "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                              type: "AdaptiveCard",
+                              version: "1.4",
+                              body: [{type: "TextBlock", wrap: true, text: (gsub("\n"; "\n\n"))}]
+                            }
+                          }]
+                        }' < "$msg")
+                        code=$(curl --silent --show-error --retry 3 --output /dev/null \
+                          --write-out '%{http_code}' -X POST -H 'Content-Type: application/json' \
+                          --data "$payload" "$TEAMS_WEBHOOK_URL") || code="curl_error"
+                        echo "teams_post_status=${code} file=$(basename "$msg")"
+                      done
+                  when:
+                    stageStatus: All
+                    condition: <+pipeline.variables.notifyTeams> == "true"
+              - step:
+                  type: Run
+                  name: Check Result
+                  identifier: check_result
+                  spec:
+                    shell: Sh
+                    command: |-
+                      set -eu
+                      result="<+steps.failure_analyzer.output.outputVariables.TASK_SUCCESS>"
+                      echo "TASK_SUCCESS=${result}"
+                      if [ "${result}" != "true" ]; then
+                        # Non-fatal: v0 output path for TASK_SUCCESS is unconfirmed.
+                        echo "WARNING: failure analysis agent did not report success" >&2
+                      fi
