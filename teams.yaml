@@ -8,3 +8,7 @@ teams:
     org: TemplateSandbox
     prefix: ""                      # account admins' own templates: unprefixed, but never inside another team's prefix
     source_repo: harness-templates-sandbox
+  delegate-ecs:
+    org: delegate_ecs_example
+    prefix: "delegate_ecs_"         # every identifier this team promotes starts with this
+    source_repo: harness-delegate-ecs-pipelines-release
