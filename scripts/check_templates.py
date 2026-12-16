@@ -278,12 +278,14 @@ def stable(base):
 
 
 # ---------------------------------------------------------------- promotion (account repo)
+NOTES_RE = re.compile(r"^docs/migrations/(?P<id>[a-z0-9_]+)_v\d+\.\d+\.md$")
 BRANCH_RE = re.compile(r"^(?:revert-\d+-)?promote/(?P<team>[a-z0-9][a-z0-9-]*)$")
 
 
 def promotion(base, branch):
     """A PR that touches templates must come from promote/<team> (or a revert of one) and touch only that team's
-    prefix, under the account org. Nothing else (stable.yaml, teams.yaml, scripts) may change in it."""
+    prefix, under the account org, plus that team's docs/migrations notes. Nothing else (stable.yaml, teams.yaml,
+    scripts) may change in it."""
     changed = git("diff", "--name-only", "--no-renames", f"{base}...HEAD").splitlines()
     tpl_root = f".harness/orgs/{ORG_OF['production']}/templates/"
     touched = [c for c in changed if c.startswith(".harness/orgs/")]
@@ -302,10 +304,13 @@ def promotion(base, branch):
     prefix = team.get("prefix", "")
     others = [t["prefix"] for k, t in teams.items() if k != m["team"] and t.get("prefix")]
     for c in changed:
-        if not c.startswith(tpl_root):
-            err(c, f"a promotion from {m['team']} may only change files under {tpl_root}")
+        note = NOTES_RE.match(c)
+        if not c.startswith(tpl_root) and not note:
+            err(c, f"a promotion from {m['team']} may only change files under {tpl_root} "
+                   "or its migration notes at docs/migrations/<id>_vX.Y.md")
             continue
-        ident = c[len(tpl_root):].split("/", 1)[0]
+        # a MAJOR's migration notes travel in the same PR and follow the same ownership rule as the template
+        ident = note["id"] if note else c[len(tpl_root):].split("/", 1)[0]
         if prefix and not ident.startswith(prefix):
             err(c, f"{m['team']} may only promote identifiers starting with {prefix!r}")
         elif not prefix and any(ident.startswith(o) for o in others):
