@@ -1,0 +1,365 @@
+# Stage template: deploy ONE wave of delegate sets to ECS (Basic strategy, native ECS steps).
+# It deploys into what you already have: the set's service, environment and infra definition (= where it
+# runs: connector, region, cluster) come from config/deployments.yaml by id. Only the image tag changes:
+# it is set on the set's artifact source through serviceInputs, so the service's tag must be <+input>.
+# Matrix items are ":"-separated cells built by Delegate_Fleet_Sync v4 (fields listed under strategy).
+# Per delegate set, in order:
+#   self_upgrade_guard -> count_check -> delegate_token (only if the set has token.manage; ensure|rotate) -> ECS setup
+#   -> canary -> verify_canary (AI Verify on the set's log group) -> 100%
+#   -> token_cleanup (only if token.manage: revoke this set's older tokens once nothing uses them).
+# The token step runs BEFORE the ECS steps so new tasks read the new token from AWS Secrets Manager by
+# name; on rollback the restored tasks read the same (new, valid) token. Old tokens are revoked last.
+# verify_canary uses monitored service template Delegate_Logs (templates/delegate-logs-monitored-service.yaml).
+# Two sets of one service+environment must not share a wave: they would share one monitored service.
+# First install of a set (no ECS service running yet): verify_canary is skipped (no baseline to compare with).
+template:
+  name: Deploy Delegate ECS
+  identifier: delegate_ecs_deploy
+  versionLabel: v1.0   # first account-level release; earlier history: project-level template Deploy_Delegate_ECS
+  type: Stage
+  orgIdentifier: InternalOps
+  tags: {}
+  spec:
+    type: Deployment
+    spec:
+      deploymentType: ECS
+      service:
+        serviceRef: <+<+matrix.cell>.split(":")[1]>
+        serviceInputs:
+          serviceDefinition:
+            type: ECS
+            spec:
+              artifacts:
+                primary:
+                  sources:
+                    - identifier: <+<+matrix.cell>.split(":")[5]>
+                      type: Ecr
+                      spec:
+                        tag: <+<+matrix.cell>.split(":")[4]>
+      environment:
+        environmentRef: <+<+matrix.cell>.split(":")[2]>
+        deployToAll: false
+        infrastructureDefinitions:
+          - identifier: <+<+matrix.cell>.split(":")[3]>
+      execution:
+        steps:
+          # Enforced in every cell, so pipelines that call this template without Delegate_Fleet_Sync are covered too.
+          # Fails before anything changes if this cell would upgrade the delegate running the stage.
+          - step:
+              type: ShellScript
+              name: Self Upgrade Guard
+              identifier: self_upgrade_guard
+              timeout: 2m
+              spec:
+                shell: Bash
+                onDelegate: true
+                executionTarget: {}
+                source:
+                  type: Inline
+                  spec:
+                    script: |
+                      set -euo pipefail
+                      die() { echo "ERROR: self-upgrade guard: $*" >&2; exit 1; }
+                      RUNNER_NAME="${DELEGATE_NAME:-}"; RUNNER_TAGS="${DELEGATE_TAGS:-}"   # the delegate running this step
+                      norm() { tr ',' '\n' <<<"$1" | sed 's/^ *//;s/ *$//' | grep -v '^$' | sort -u || true; }
+                      [ -n "$(norm "$DEPLOYER_SELECTOR")" ] || die "deployerSelector is empty; pin the stage to a deployer delegate outside the fleet"
+                      [ "$SET_TAGS" != "-" ] || SET_TAGS=""
+                      [[ -n "$SET_NAME" && "$SET_NAME" != none && "$SET_NAME" != null ]] || die "no delegate name in this matrix cell (use Delegate_Fleet_Sync v4)"
+                      hit=$(comm -12 <(norm "$DEPLOYER_SELECTOR") <(norm "$SET_NAME,$SET_TAGS") | paste -sd, -)
+                      [ -z "$hit" ] || die "set $SET_NAME has name/tags [$hit] that are deployer selectors; it would upgrade its own deployer"
+                      [ "$RUNNER_NAME" != "$SET_NAME" ] || die "this stage runs on delegate $RUNNER_NAME, the set being upgraded"
+                      [ "$RUNNER_NAME" != "$SET_ID" ] || die "this stage runs on delegate $RUNNER_NAME, the set being upgraded"
+                      if [ -n "$(norm "$RUNNER_TAGS")" ] && [ "$(norm "$RUNNER_TAGS")" = "$(norm "$SET_TAGS")" ]; then
+                        die "this stage runs on a delegate with the same tags as set $SET_NAME ($RUNNER_TAGS)"
+                      fi
+                      echo "ok: deploying $SET_NAME from ${RUNNER_NAME:-deployer} (selector: $DEPLOYER_SELECTOR)"
+                environmentVariables:
+                  - name: DEPLOYER_SELECTOR
+                    type: String
+                    value: <+stage.variables.deployerSelector>
+                  - name: SET_ID
+                    type: String
+                    value: <+stage.variables.setName>
+                  - name: SET_NAME
+                    type: String
+                    value: <+stage.variables.delegateName>
+                  - name: SET_TAGS
+                    type: String
+                    value: <+stage.variables.delegateTags>
+                outputVariables: []
+          # The 100% step can only finish if it changes the task count. With desiredCount <= delegate_canary_count
+          # the canary is already the whole set: resize_full is a no-op, ECS never reports a new steady state, and
+          # the step waits out its 20m timeout and rolls back a healthy set. Fail here instead, before any change.
+          # Reads service variable desiredCount (the example service's name); a service without it is not checked.
+          - step:
+              type: ShellScript
+              name: Count Check
+              identifier: count_check
+              timeout: 2m
+              spec:
+                shell: Bash
+                onDelegate: true
+                executionTarget: {}
+                source:
+                  type: Inline
+                  spec:
+                    script: |
+                      set -euo pipefail
+                      die() { echo "ERROR: count check: $*" >&2; exit 1; }
+                      norm() { printf '%s' "$1" | tr -d "\"' "; }
+                      DESIRED=$(norm "$DESIRED"); CANARY=$(norm "$CANARY")
+                      [[ "$CANARY" =~ ^[1-9][0-9]*$ ]] || die "project variable delegate_canary_count must be a whole number >= 1, got '$CANARY'"
+                      # An unresolved expression arrives as its own text (it contains serviceVariables); never write the
+                      # expression opener in this script: Harness would try to evaluate it.
+                      if [[ -z "$DESIRED" || "$DESIRED" == null || "$DESIRED" == *serviceVariables* ]]; then
+                        echo "WARN: service has no variable desiredCount; not checked. Keep the service's desired count above delegate_canary_count ($CANARY)."
+                        exit 0
+                      fi
+                      [[ "$DESIRED" =~ ^[0-9]+$ ]] || die "set $SET_ID: desiredCount must be a whole number, got '$DESIRED'"
+                      [ "$DESIRED" -gt "$CANARY" ] || die "set $SET_ID: desiredCount ($DESIRED) must be greater than delegate_canary_count ($CANARY). Otherwise the 100% step has nothing to change, times out after 20m and rolls back. Raise desiredCount in the set's override (or lower delegate_canary_count)"
+                      echo "ok: set $SET_ID desiredCount $DESIRED > canary $CANARY"
+                environmentVariables:
+                  - name: SET_ID
+                    type: String
+                    value: <+stage.variables.setName>
+                  - name: DESIRED
+                    type: String
+                    value: <+serviceVariables.desiredCount>
+                  - name: CANARY
+                    type: String
+                    value: <+variable.delegate_canary_count>
+                outputVariables: []
+          - step:
+              name: Delegate Token
+              identifier: delegate_token
+              when:   # token.manage omitted/false = you manage this delegate's token; the rollout leaves it alone
+                stageStatus: Success
+                condition: <+stage.variables.tokenAction> != "none"
+              template:
+                templateRef: delegate_ecs_token
+                versionLabel: v1.0
+                templateInputs:
+                  type: ShellScript
+                  timeout: 5m
+                  spec:
+                    environmentVariables:
+                      - name: ACTION
+                        type: String
+                        value: <+stage.variables.tokenAction>
+                      - name: DELEGATE_NAME
+                        type: String
+                        value: <+stage.variables.delegateName>
+                      - name: SECRET_MANAGER
+                        type: String
+                        value: <+stage.variables.secretManager>
+                      - name: HARNESS_API_KEY
+                        type: String
+                        value: <+stage.variables.harnessApiKey>
+                      - name: WAIT_MINUTES
+                        type: String
+                        value: "0"
+                      - name: TOKEN_ORG
+                        type: String
+                        value: <+stage.variables.tokenOrg>
+                      - name: TOKEN_PROJECT
+                        type: String
+                        value: <+stage.variables.tokenProject>
+          - step:
+              type: EcsServiceSetup
+              name: Setup New Service
+              identifier: service_setup
+              spec:
+                resizeStrategy: ResizeNewFirst
+                sameAsAlreadyRunningInstances: false
+              timeout: 20m
+          - step:
+              type: EcsUpgradeContainer
+              name: Resize New To Canary
+              identifier: resize_canary
+              # A COUNT, not a percentage: 10% of a 2-task set rounds down to 0 tasks (no canary at all).
+              # Old service stays at delegate_canary_old_percent (100 = untouched) until resize_full.
+              spec:
+                newServiceInstanceCount: <+variable.delegate_canary_count>
+                newServiceInstanceUnit: Count
+                downsizeOldServiceInstanceCount: <+variable.delegate_canary_old_percent>
+                downsizeOldServiceInstanceUnit: Percentage
+              timeout: 10m   # a canary that cannot start fails here (then rolls back) instead of hanging
+          # Warm-up: a new delegate logs ~50 startup-only patterns in its first minutes (client tools, Jetty,
+          # Chronicle). The old tasks have been up for days and log none of them, so Verify would flag every
+          # canary. Waiting first moves startup before the analysis window; the canary is then compared in
+          # steady state. Same condition as verify_canary.
+          - step:
+              type: Wait
+              name: Canary Warmup
+              identifier: canary_warmup
+              when:
+                stageStatus: Success
+                condition: <+execution.steps.service_setup.deploymentInfoOutcome.serverInstanceInfoList.size()> > 0
+              spec:
+                duration: <+stage.variables.canaryWarmup>
+          # AI Verify: canary tasks (new hosts in /ecs/<set>) vs the old tasks still running (control), on the
+          # delegate logs. A failure hits the stage's StageRollback: canary removed, later waves never start.
+          # failOnNoAnalysis: no logs = no evidence the canary is healthy = fail, not pass.
+          # Runs only when service_setup found tasks already running (the control group). On a first install the
+          # list is empty: there is no baseline to compare with.
+          - step:
+              type: Verify
+              name: Verify Canary
+              identifier: verify_canary
+              timeout: 40m
+              when:
+                stageStatus: Success
+                condition: <+execution.steps.service_setup.deploymentInfoOutcome.serverInstanceInfoList.size()> > 0
+              spec:
+                type: Canary
+                monitoredService:
+                  type: Template
+                  spec:
+                    monitoredServiceTemplateRef: delegate_ecs_logs
+                    versionLabel: v1.0
+                    templateInputs:
+                      serviceRef: <+service.identifier>
+                      environmentRef: <+env.identifier>
+                      variables:
+                        - name: logGroup
+                          type: String
+                          value: <+stage.variables.logGroup>
+                        - name: awsConnector
+                          type: String
+                          value: <+infra.connectorRef>
+                        - name: region
+                          type: String
+                          value: <+infra.region>
+                spec:
+                  sensitivity: Medium
+                  duration: <+stage.variables.verifyDuration>
+                  failOnNoAnalysis: true
+          - step:
+              type: EcsUpgradeContainer
+              name: Resize New To 100 And Scale Down Previous
+              identifier: resize_full
+              spec:
+                newServiceInstanceCount: 100
+                newServiceInstanceUnit: Percentage
+                downsizeOldServiceInstanceCount: 0
+                downsizeOldServiceInstanceUnit: Count
+              timeout: 20m
+          - stepGroup:
+              name: Token Cleanup
+              identifier: token_cleanup
+              when:
+                stageStatus: Success
+                condition: <+stage.variables.tokenAction> != "none"
+              # Housekeeping only: a slow disconnect must not roll back a healthy deployment.
+              # Anything left active is revoked by the next run of this stage for the set.
+              failureStrategies:
+                - onFailure:
+                    errors: [AllErrors]
+                    action: { type: Ignore }
+              steps:
+                - step:
+                    name: Revoke Old Tokens
+                    identifier: revoke_old_tokens
+                    template:
+                      templateRef: delegate_ecs_token
+                      versionLabel: v1.0
+                      templateInputs:
+                        type: ShellScript
+                        timeout: 15m
+                        spec:
+                          environmentVariables:
+                            - name: ACTION
+                              type: String
+                              value: cleanup
+                            - name: DELEGATE_NAME
+                              type: String
+                              value: <+stage.variables.delegateName>
+                            - name: SECRET_MANAGER
+                              type: String
+                              value: <+stage.variables.secretManager>
+                            - name: HARNESS_API_KEY
+                              type: String
+                              value: <+stage.variables.harnessApiKey>
+                            - name: WAIT_MINUTES
+                              type: String
+                              value: <+stage.variables.tokenRevokeWaitMinutes>
+                            - name: TOKEN_ORG
+                              type: String
+                              value: <+stage.variables.tokenOrg>
+                            - name: TOKEN_PROJECT
+                              type: String
+                              value: <+stage.variables.tokenProject>
+        rollbackSteps:
+          - step:
+              type: EcsBasicRollback
+              name: Basic Rollback
+              identifier: basic_rollback
+              spec: {}
+              timeout: 10m
+    delegateSelectors: <+variable.delegate_deployer_selector.split(",")>
+    when:
+      pipelineStatus: Success
+      condition: <+input>   # pipeline passes 'WAVEn_SIZE != "0"'; an empty wave's matrix holds one placeholder cell, so it is skipped, not failed
+    strategy:
+      # cell = name:service:environment:infraDefinition:image:artifactSource:delegateName:tokenOrg:
+      #        tokenProject:delegateTags:tokenAction:secretManager:logGroup:fingerprint
+      # (0..13; "-" = empty). The fingerprint is how the next run sees this set is already deployed.
+      matrix:
+        cell: <+input>
+        maxConcurrency: <+variable.delegate_max_concurrency>
+        nodeName: <+<+matrix.cell>.split(":")[0]>
+    failureStrategies:
+      - onFailure:
+          errors: [AllErrors]
+          action: { type: StageRollback }
+    variables:
+      - name: deployerSelector
+        type: String
+        description: Comma list, SAME value as this stage's delegateSelectors (project variable delegate_deployer_selector). The self-upgrade guard fails a cell whose set matches it
+        value: <+variable.delegate_deployer_selector>
+      # Per set, from the matrix cell (Delegate_Fleet_Sync v4 fills defaults and validates every field).
+      - name: setName
+        type: String
+        value: <+<+matrix.cell>.split(":")[0]>
+      - name: delegateName
+        type: String
+        value: <+<+matrix.cell>.split(":")[6]>
+      - name: tokenOrg
+        type: String
+        description: org the delegate registers in ("-" = account-level)
+        value: <+<+matrix.cell>.split(":")[7]>
+      - name: tokenProject
+        type: String
+        description: project the delegate registers in ("-" = org- or account-level)
+        value: <+<+matrix.cell>.split(":")[8]>
+      - name: delegateTags
+        type: String
+        description: comma list ("-" = none)
+        value: <+<+matrix.cell>.split(":")[9]>
+      - name: tokenAction
+        type: String
+        description: ensure = create a token only if the set has none; rotate = mint a new one; none = token not managed by the rollout
+        value: <+<+matrix.cell>.split(":")[10]>
+      - name: secretManager
+        type: String
+        value: <+<+matrix.cell>.split(":")[11]>
+      - name: logGroup
+        type: String
+        description: CloudWatch log group AI Verify reads
+        value: <+<+matrix.cell>.split(":")[12]>
+      - name: harnessApiKey
+        type: String
+        description: Expression resolving the service-account API key (delegate tokens + secrets), e.g. a Secret-type pipeline variable
+        value: <+input>
+      - name: tokenRevokeWaitMinutes
+        type: String
+        description: How long cleanup waits for old-token delegates to disconnect before leaving them to the next run
+        value: "10"
+      - name: canaryWarmup
+        type: String
+        description: How long to wait after the canary starts before AI Verify, so delegate startup logs are not analysed
+        value: 3m
+      - name: verifyDuration
+        type: String
+        description: How long AI Verify watches the canary, in minutes with an m suffix (5m minimum). Longer = more log data = a better verdict
+        value: <+input>.default(5m)

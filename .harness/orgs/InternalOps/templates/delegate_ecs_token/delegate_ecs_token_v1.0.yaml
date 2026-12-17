@@ -1,0 +1,213 @@
+# Step template: the full delegate-token lifecycle, one token PER delegate set, no humans involved.
+#
+#   ACTION=ensure   create a token only if the set has none (or its token was revoked)   -> every deploy
+#   ACTION=rotate   always mint a fresh token                                          -> rotateToken=true / schedule
+#   ACTION=cleanup  revoke this set's older tokens once no delegate is connected with them
+#
+# Where the token lives: a Harness secret "delegate_token_<name>" (Harness name "<delegateName>/token")
+# stored in an AWS Secrets Manager connector whose prefix is <+variable.delegate_token_secret_prefix>.
+# Harness writes it to AWS as "<prefix>/<delegateName>/token", which is exactly what the task
+# definition's DELEGATE_TOKEN valueFrom (a partial Secrets Manager ARN) points at. The fixed "/token"
+# ending matters: a partial ARN whose name ends in "-" + 6 chars (e.g. "nonprod-shared") is read by
+# AWS as name + random suffix and does not resolve. A secret stored under an older name is moved to
+# the new one on the next run (Harness creates the new AWS secret and deletes the old one).
+# So: no AWS CLI, no AWS credentials and no token value ever pass through this script's output.
+# The secret's tag "delegateTokenName" records which token is current.
+#
+# Token scope = where the delegate registers: TOKEN_ORG/TOKEN_PROJECT (empty or "-" = none, i.e. an
+# org-level or account-level delegate). The secret always lives in the pipeline's project (ORG_ID/PROJECT_ID).
+# Moving a set to another scope mints a token there; tokens left in the old scope are not cleaned up here.
+#
+# Token names: <delegateName>-<pipeline sequenceId>-<epoch>. Cleanup only ever touches ACTIVE tokens
+# matching exactly that pattern for this delegate, never the current one, and never anything if the
+# secret does not exist yet.
+template:
+  name: Delegate Token
+  identifier: delegate_ecs_token
+  versionLabel: v1.0   # first account-level release; earlier history: project-level template Delegate_Token
+  type: Step
+  orgIdentifier: InternalOps
+  tags: {}
+  spec:
+    type: ShellScript
+    timeout: <+input>.default(15m)
+    spec:
+      shell: Bash
+      onDelegate: true
+      executionTarget: {}
+      source:
+        type: Inline
+        spec:
+          script: |
+            set -euo pipefail
+            set +x   # never trace: the token passes through this shell
+            die() { echo "ERROR: $*" >&2; exit 1; }
+            [[ "$ACTION" =~ ^(ensure|rotate|cleanup)$ ]] || die "ACTION must be ensure|rotate|cleanup, got '$ACTION'"
+            [[ "$DELEGATE_NAME" =~ ^[a-z0-9][a-z0-9-]{0,61}$ ]] || die "bad delegate name '$DELEGATE_NAME'"
+            TOKEN_NAME=""; ROTATED=false; REVOKED=""
+
+            if ! command -v jq >/dev/null 2>&1; then
+              case "$(uname -m)" in aarch64|arm64) A=arm64;; *) A=amd64;; esac
+              curl -fsSL -o /tmp/jq "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-${A}" \
+                || die "jq is not on the deployer delegate and could not be downloaded: install jq on it"
+              chmod +x /tmp/jq; export PATH="/tmp:$PATH"
+            fi
+
+            API="${HARNESS_URL%/}/ng/api"
+            SQ="accountIdentifier=${ACCOUNT_ID}&orgIdentifier=${ORG_ID}&projectIdentifier=${PROJECT_ID}"   # where the secret lives
+            TQ="accountIdentifier=${ACCOUNT_ID}"                                                           # token scope = delegate scope
+            scope() { case "${1:-}" in -|null|'""') echo "" ;; *) echo "$1" ;; esac; }
+            TOKEN_ORG=$(scope "${TOKEN_ORG:-}"); TOKEN_PROJECT=$(scope "${TOKEN_PROJECT:-}")
+            for v in "$TOKEN_ORG" "$TOKEN_PROJECT"; do [[ -z "$v" || "$v" =~ ^[a-zA-Z_][a-zA-Z0-9_]{0,127}$ ]] || die "bad token scope identifier '$v'"; done
+            [[ -z "$TOKEN_PROJECT" || -n "$TOKEN_ORG" ]] || die "TOKEN_PROJECT needs TOKEN_ORG"
+            echo "token scope: ${TOKEN_ORG:-<account>}${TOKEN_PROJECT:+/$TOKEN_PROJECT}"
+            [ -n "${TOKEN_ORG:-}" ] && TQ+="&orgIdentifier=${TOKEN_ORG}"
+            [ -n "${TOKEN_PROJECT:-}" ] && TQ+="&projectIdentifier=${TOKEN_PROJECT}"
+            SECRET_ID="delegate_token_${DELEGATE_NAME//-/_}"
+            SECRET_NAME="${DELEGATE_NAME}/token"   # AWS name: <prefix>/<delegateName>/token (see header)
+
+            WORK=$(mktemp -d); chmod 700 "$WORK"; trap 'rm -rf "$WORK"' EXIT
+            printf 'x-api-key: %s\nContent-Type: application/json\n' "$HARNESS_API_KEY" > "$WORK/h"   # keeps the key off argv
+            # call METHOD URL [curl args]: body -> $WORK/b, prints the HTTP code. Never prints the body.
+            call() { local m=$1 u=$2; shift 2; curl -sS -o "$WORK/b" -w '%{http_code}' -X "$m" -H @"$WORK/h" "$@" "$u"; }
+            msg() { jq -r '.message // .responseMessages[0].message // "no message"' "$WORK/b" 2>/dev/null || echo "unparseable response"; }
+
+            # Current token, from the secret's tag. SECRET_EXISTS=false if the secret is not there yet.
+            code=$(call GET "$API/v2/secrets/${SECRET_ID}?${SQ}")
+            if [ "$code" = 200 ]; then
+              SECRET_EXISTS=true; CURRENT=$(jq -r '.data.secret.tags.delegateTokenName // ""' "$WORK/b")
+              STORED_NAME=$(jq -r '.data.secret.name // ""' "$WORK/b")
+            elif grep -qiE 'not (be )?found|does not exist' "$WORK/b"; then
+              SECRET_EXISTS=false; CURRENT=""; STORED_NAME=""
+            else
+              die "read secret ${SECRET_ID}: HTTP $code $(msg)"
+            fi
+
+            # This delegate's ACTIVE fleet-managed tokens (exact name pattern only).
+            active_tokens() {
+              local c; c=$(call GET "$API/delegate-token-ng?${TQ}&status=ACTIVE")
+              [ "$c" = 200 ] || die "list tokens: HTTP $c $(msg)"
+              jq -r --arg n "$DELEGATE_NAME" '.resource[]?.name | select(test("^" + $n + "-[0-9]+-[0-9]+$"))' "$WORK/b"
+            }
+
+            cleanup() {
+              local deadline pending list t c n
+              deadline=$(( $(date +%s) + ${WAIT_MINUTES:-10} * 60 ))
+              while :; do
+                pending=0
+                list=$(active_tokens)
+                for t in $list; do
+                  [ "$t" = "$CURRENT" ] && continue
+                  c=$(call GET "$API/delegate-token-ng/delegate-groups?${TQ}&delegateTokenName=${t}")
+                  [ "$c" = 200 ] || die "delegate groups for $t: HTTP $c $(msg)"
+                  n=$(jq '[.resource.delegateGroupDetails[]?.delegateInstanceDetails[]? | select(.activelyConnected == true)] | length' "$WORK/b")
+                  if [ "$n" = 0 ]; then
+                    c=$(call PUT "$API/delegate-token-ng?${TQ}&tokenName=${t}")
+                    [ "$c" = 200 ] || die "revoke $t: HTTP $c $(msg)"
+                    echo "revoked $t"; REVOKED+="${REVOKED:+,}$t"
+                  else
+                    echo "$t still used by $n connected delegate(s); waiting"; pending=$((pending + 1))
+                  fi
+                done
+                [ "$pending" = 0 ] && break
+                [ "$(date +%s)" -lt "$deadline" ] || die "$pending old token(s) still in use after ${WAIT_MINUTES:-10}m; the next run cleans them up"
+                sleep 30
+              done
+            }
+
+            mint() {
+              local new code m
+              new="${DELEGATE_NAME}-<+pipeline.sequenceId>-$(date +%s)"
+              code=$(call POST "$API/delegate-token-ng?${TQ}&tokenName=${new}")
+              [ "$code" = 200 ] || die "create token $new: HTTP $code $(msg)"
+              TOKEN=$(jq -r '.resource.value // empty' "$WORK/b"); : > "$WORK/b"
+              [ -n "$TOKEN" ] || die "token API returned no value for $new"
+              export TOKEN
+              jq -n --arg id "$SECRET_ID" --arg name "$SECRET_NAME" --arg set "$DELEGATE_NAME" --arg org "$ORG_ID" --arg proj "$PROJECT_ID" \
+                    --arg sm "$SECRET_MANAGER" --arg tok "$new" \
+                '{secret:{type:"SecretText", identifier:$id, name:$name, orgIdentifier:$org, projectIdentifier:$proj,
+                          description:"Delegate token for \($set). Managed by the Delegate_Token step template; do not edit.",
+                          tags:{delegateTokenName:$tok, managedBy:"delegate-fleet"},
+                          spec:{secretManagerIdentifier:$sm, valueType:"Inline", value:env.TOKEN}}}' > "$WORK/req"
+              unset TOKEN
+              if [ "$SECRET_EXISTS" = true ]; then
+                code=$(call PUT "$API/v2/secrets/${SECRET_ID}?${SQ}" --data-binary @"$WORK/req")
+              else
+                code=$(call POST "$API/v2/secrets?${SQ}" --data-binary @"$WORK/req")
+              fi
+              rm -f "$WORK/req"
+              if [ "$code" != 200 ]; then
+                m=$(msg); call PUT "$API/delegate-token-ng?${TQ}&tokenName=${new}" >/dev/null || true   # don't leave an orphan token
+                die "store token in secret ${SECRET_ID}: HTTP $code $m"
+              fi
+              TOKEN_NAME="$new"; ROTATED=true
+              echo "${DELEGATE_NAME}: new token $new stored in ${SECRET_ID} (${SECRET_MANAGER}); previous: ${CURRENT:-none}"
+            }
+
+            # No early exits below: Harness reads the output variables after the last line runs.
+            if [ "$ACTION" = cleanup ]; then
+              if [ -z "$CURRENT" ]; then
+                echo "No current token recorded for ${DELEGATE_NAME}; nothing to clean up."
+              else
+                TOKEN_NAME="$CURRENT"; cleanup
+                echo "current token: $CURRENT; revoked: ${REVOKED:-none}"
+              fi
+            elif [ "$ACTION" = ensure ] && [ -n "$CURRENT" ]; then
+              list=$(active_tokens)   # separate assignment so a failed listing stops the step
+              if [ "$STORED_NAME" != "$SECRET_NAME" ]; then
+                echo "${DELEGATE_NAME}: secret is stored as '${STORED_NAME}', expected '${SECRET_NAME}'; minting a new token under the new name."
+                mint
+              elif grep -qxF "$CURRENT" <<<"$list"; then
+                TOKEN_NAME="$CURRENT"
+                echo "${DELEGATE_NAME}: token $CURRENT is active; nothing to do."
+              else
+                echo "${DELEGATE_NAME}: recorded token $CURRENT is no longer active; minting a new one."
+                mint
+              fi
+            else
+              mint
+            fi
+      environmentVariables:
+        - name: ACTION
+          type: String
+          value: <+input>.allowedValues(ensure,rotate,cleanup)
+        - name: DELEGATE_NAME
+          type: String
+          value: <+input>
+        - name: SECRET_MANAGER
+          type: String
+          value: <+input>
+        - name: HARNESS_API_KEY        # an expression that resolves a secret, e.g. <+secrets.getValue("delegate_fleet_api_key")>
+          type: String
+          value: <+input>
+        - name: WAIT_MINUTES
+          type: String
+          value: <+input>.default(10)
+        - name: TOKEN_ORG
+          type: String
+          value: <+input>
+        - name: TOKEN_PROJECT
+          type: String
+          value: <+input>
+        - name: HARNESS_URL
+          type: String
+          value: <+variable.delegate_manager_url>
+        - name: ACCOUNT_ID
+          type: String
+          value: <+account.identifier>
+        - name: ORG_ID
+          type: String
+          value: <+pipeline.orgIdentifier>
+        - name: PROJECT_ID
+          type: String
+          value: <+pipeline.projectIdentifier>
+      outputVariables:
+        - name: TOKEN_NAME
+          type: String
+          value: TOKEN_NAME
+        - name: ROTATED
+          type: String
+          value: ROTATED
+        - name: REVOKED
+          type: String
+          value: REVOKED

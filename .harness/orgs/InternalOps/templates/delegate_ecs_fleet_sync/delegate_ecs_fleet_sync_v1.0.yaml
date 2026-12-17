@@ -1,0 +1,317 @@
+# Stage template: reads config/deployments.yaml at ONE commit, validates it and hands the rollout its waves,
+# containing ONLY the delegate sets that changed. It never creates or edits Harness entities: services,
+# environments, infra definitions, overrides and connectors are yours (see docs/contract.md).
+#
+#   1. keep the sets of this pipeline's `tier`; the tier needs 2+ sets in 2+ waves (1, 2[, 3], no gap)
+#   2. onlyTargets (comma list of set names or infraDefinition ids; empty = all of the tier)
+#   3. validate (fails closed): ids, image <version>-<sha> with the version in config/allowed-versions.yaml,
+#      tags, token/org/project shape, duplicates, an env with two tiers, two sets of one service+env in a wave,
+#      and the SELF-UPGRADE GUARD (no selected set may be the deployer delegate)
+#   4. change detection: a fingerprint per set (service, artifactSource, env, infra, image, delegate name/tags,
+#      token scope + settings, logGroup, redeploy) is compared with the fingerprint of that set's last
+#      SUCCESSFUL deploy in this pipeline's execution history. Equal = skipped. force=true deploys all.
+#      Cron trigger runs (token rotation) redeploy every set with token.manage=true, tokenAction=rotate.
+#   5. outputs WAVE1..WAVE3: JSON lists of ":"-separated matrix cells (see the end of the script), a
+#      placeholder cell + WAVEn_SIZE=0 for an empty wave; CONFIG_SHA (the commit read); DEPLOY / SKIPPED.
+#
+# Keep the stage identifier Load_Targets and step identifier read_config: the rollout reads
+# <+pipeline.stages.Load_Targets.spec.execution.steps.read_config.output.outputVariables.WAVEn>.
+template:
+  name: Delegate Fleet Sync
+  identifier: delegate_ecs_fleet_sync
+  versionLabel: v1.0   # first account-level release; earlier history: project-level template Delegate_Fleet_Sync
+  type: Stage
+  orgIdentifier: InternalOps
+  tags: {}
+  spec:
+    type: Custom
+    spec:
+      execution:
+        steps:
+          - step:
+              type: ShellScript
+              name: Read Config
+              identifier: read_config
+              timeout: 10m
+              spec:
+                shell: Bash
+                onDelegate: true
+                executionTarget: {}
+                delegateSelectors: <+variable.delegate_deployer_selector.split(",")>
+                source:
+                  type: Inline
+                  spec:
+                    script: |
+                      set -euo pipefail
+                      set +x
+                      die() { echo "ERROR: $*" >&2; exit 1; }
+                      WAVE1="[]"; WAVE2="[]"; WAVE3="[]"; WAVE1_SIZE=0; WAVE2_SIZE=0; WAVE3_SIZE=0; CONFIG_SHA=""; DEPLOY=""; SKIPPED=""
+                      # Identity of the delegate running this step (fleet delegates get both from their task definition).
+                      RUNNER_NAME="${DELEGATE_NAME:-}"; RUNNER_TAGS="${DELEGATE_TAGS:-}"
+                      [ -n "${DEPLOYER_SELECTOR//[ ,]/}" ] || die "deployerSelector is empty: the rollout must be pinned to a deployer delegate outside the fleet"
+                      # An empty runtime-input default arrives as the literal "" (two quote chars), an unset one as "null".
+                      norm() { printf '%s' "$1" | tr -d "\"' " | sed 's/^null$//'; }
+                      ONLY_TARGETS=$(norm "$ONLY_TARGETS"); CONFIG_REF=$(norm "$CONFIG_REF"); TIER=$(norm "$TIER"); FORCE=$(norm "$FORCE")
+                      TRIGGER_TYPE=$(norm "${TRIGGER_TYPE:-}"); DEFAULT_SECRET_MANAGER=$(norm "${DEFAULT_SECRET_MANAGER:-}")
+                      [[ "$TIER" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "tier is required (lowercase [a-z0-9-]), got '$TIER'"
+                      [[ "$FORCE" =~ ^(true|false)?$ ]] || die "force must be true or false, got '$FORCE'"
+                      ROTATE=false; [ "$TRIGGER_TYPE" = SCHEDULER_CRON ] && ROTATE=true
+                      echo "tier: $TIER  onlyTargets: ${ONLY_TARGETS:-<all sets of the tier>}  force: ${FORCE:-false}  token rotation run: $ROTATE"
+                      case "$(uname -m)" in aarch64|arm64) A=arm64;; *) A=amd64;; esac
+                      mkdir -p /tmp/fleet-bin; export PATH="/tmp/fleet-bin:$PATH"
+                      # jq/yq: the delegate's own copy first; otherwise downloaded from github.com (needs internet access).
+                      command -v jq >/dev/null || { curl -fsSL -o /tmp/fleet-bin/jq "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-${A}" && chmod +x /tmp/fleet-bin/jq; } \
+                        || die "jq is not on the deployer delegate and could not be downloaded: install jq on it"
+                      command -v yq >/dev/null || { curl -fsSL -o /tmp/fleet-bin/yq "https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_${A}" && chmod +x /tmp/fleet-bin/yq; } \
+                        || die "yq v4 is not on the deployer delegate and could not be downloaded: install yq on it"
+                      sha() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -c1-12; }
+
+                      W=$(mktemp -d); chmod 700 "$W"; trap 'rm -rf "$W"' EXIT
+                      printf 'Authorization: token %s\n' "$GIT_TOKEN" > "$W/gh"
+                      # Pin the whole run to ONE commit: the git trigger's commit, else the branch HEAD resolved once here.
+                      [[ "$CONFIG_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "bad delegate_config_repo '$CONFIG_REPO'"
+                      GH_API=$(norm "${GITHUB_API_URL:-}"); GH_API="${GH_API:-https://api.github.com}"; GH_API="${GH_API%/}"
+                      [[ "$GH_API" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$ ]] || die "bad githubApiUrl '$GH_API' (https only)"
+                      if [[ "$CONFIG_REF" =~ ^[0-9a-f]{40}$ ]]; then
+                        echo "config: trigger commit $CONFIG_REF"
+                      else
+                        CONFIG_REF=$(curl -fsSL -H @"$W/gh" -H 'Accept: application/vnd.github.sha' \
+                          "${GH_API}/repos/${CONFIG_REPO}/commits/${CONFIG_BRANCH}")
+                        echo "config: ${CONFIG_BRANCH} HEAD = $CONFIG_REF"
+                      fi
+                      [[ "$CONFIG_REF" =~ ^[0-9a-f]{40}$ ]] || die "could not resolve a commit SHA for ${CONFIG_REPO}@${CONFIG_BRANCH}"
+                      CONFIG_SHA="$CONFIG_REF"
+                      for f in deployments allowed-versions; do
+                        curl -fsSL -H @"$W/gh" -H 'Accept: application/vnd.github.raw' \
+                          "${GH_API}/repos/${CONFIG_REPO}/contents/config/${f}.yaml?ref=${CONFIG_SHA}" -o "$W/${f}.yaml"
+                      done
+                      yq -o=json '.' "$W/deployments.yaml" > "$W/cfg.json"
+                      yq -o=json '.allowed // [] | map(tostring)' "$W/allowed-versions.yaml" > "$W/allowed.json"
+                      jq -e '.delegateSets | type == "array"' "$W/cfg.json" >/dev/null || die "config/deployments.yaml has no delegateSets list"
+
+                      # This pipeline's tier, with defaults filled in. Counted BEFORE onlyTargets: the account must have 2+ sets
+                      # in 2+ waves in git, whatever subset this run deploys.
+                      jq --arg t "$TIER" --arg porg "$ORG_ID" --arg pproj "$PROJECT_ID" --arg sm "$DEFAULT_SECRET_MANAGER" '
+                        .delegateSets |= map(select(.tier == $t)
+                          | (.delegateName // .name) as $dn
+                          | . + { delegateName: $dn,
+                                  delegateTags: (.delegateTags // []),
+                                  tokenOrg: (if has("org") then ((.org // "") | if . == "" then "-" else . end) else $porg end),
+                                  tokenProject: (if has("project") then .project elif has("org") then "-" else $pproj end),
+                                  manageToken: (.token.manage == true),
+                                  secretManager: (if .token.manage == true then (.token.secretManager // $sm) else "-" end),
+                                  logGroup: (.logGroup // "/ecs/\($dn)") })' "$W/cfg.json" > "$W/tier.json"
+                      read -r nsets nwaves < <(jq -r '.delegateSets | "\(length) \(map(.wave) | unique | length)"' "$W/tier.json")
+                      [ "$nsets" -ge 2 ] || die "tier '$TIER' has $nsets delegate set(s) in git; at least 2 are required (one keeps serving while the other upgrades)"
+                      [ "$nwaves" -ge 2 ] || die "tier '$TIER': all $nsets sets are in the same wave; put them in at least 2 waves so they never upgrade at the same time"
+                      waves=$(jq -c '.delegateSets | map(.wave) | unique' "$W/tier.json")
+                      jq -e '. == [range(1; length + 1)]' <<<"$waves" >/dev/null || die "tier '$TIER': waves must be 1, 2 (and optionally 3) with no gap, got $waves"
+                      echo "tier $TIER: $nsets sets in $nwaves waves"
+
+                      # onlyTargets = comma list of set names or infraDefinition ids of this tier (empty = all).
+                      jq --arg only "$ONLY_TARGETS" '
+                        ($only | split(",") | map(select(. != ""))) as $o
+                        | .delegateSets |= map(select(($o | length) == 0 or (.name as $n | $o | index($n)) or (.infraDefinition as $i | $o | index($i))))' \
+                        "$W/tier.json" > "$W/sel.json"
+                      [ "$(jq '.delegateSets | length' "$W/sel.json")" -gt 0 ] || die "no delegate set of tier '$TIER' matches onlyTargets='$ONLY_TARGETS'"
+
+                      # Validation, before anything runs. The regexes also keep ":" out of every field (the matrix cell separator).
+                      errors=$(jq -r --slurpfile allowed "$W/allowed.json" --slurpfile all "$W/cfg.json" '
+                        def id_ok: type == "string" and test("^[a-zA-Z_][a-zA-Z0-9_]{0,127}$");
+                        def ref_ok: type == "string" and test("^((org|account)\\.)?[a-zA-Z_][a-zA-Z0-9_]{0,127}$");
+                        def set_name: type == "string" and test("^[a-z0-9][a-z0-9-]{0,61}$");
+                        .delegateSets as $s
+                        | ( $s[] | . as $d
+                            | (if (.name | set_name) then empty else "\(.name): name must be lowercase [a-z0-9-], max 62" end),
+                              (if (.delegateName | set_name) then empty else "\(.name): delegateName must be lowercase [a-z0-9-], max 62" end),
+                              (if ([1,2,3] | index($d.wave)) then empty else "\(.name): wave must be 1, 2 or 3" end),
+                              (["service","artifactSource","environment","infraDefinition"][] as $k
+                                | if ($d[$k] | id_ok) then empty else "\($d.name): \($k) must be a Harness identifier, got \($d[$k])" end),
+                              (if (.image | type) == "string" and (.image | test("^[0-9]+\\.[0-9]+\\.[0-9]+-[A-Za-z0-9._]{1,64}$")) then
+                                 (.image | sub("-[^-]*$"; "")) as $v
+                                 | if ($allowed[0] | index($v)) then empty
+                                   else "\(.name): delegate version \($v) (image \(.image)) is not in config/allowed-versions.yaml" end
+                               else "\(.name): image must be <delegateVersion>-<sha> from Build_Custom_Delegate, got \(.image)" end),
+                              (if (.delegateTags | type) == "array" and all(.delegateTags[]; type == "string" and test("^[A-Za-z0-9._-]{1,128}$")) then empty
+                               else "\(.name): delegateTags must be a list of [A-Za-z0-9._-] strings" end),
+                              (if (.tokenOrg == "-") or (.tokenOrg | id_ok) then empty else "\(.name): bad org \(.org)" end),
+                              (if (.tokenProject == "-") or (.tokenProject | id_ok) then empty else "\(.name): bad project \(.project)" end),
+                              (if .tokenProject != "-" and .tokenOrg == "-" then "\(.name): project needs an org" else empty end),
+                              (if has("token") and ((.token | type) != "object" or ((.token.manage // false) | type) != "boolean")
+                                 then "\(.name): token must be { manage: true|false, secretManager: <connector> }" else empty end),
+                              (if .manageToken and (.secretManager | ref_ok | not)
+                                 then "\(.name): token.manage needs a secretManager (or project variable delegate_token_secret_manager)" else empty end),
+                              (if (.logGroup | type) == "string" and (.logGroup | test("^[A-Za-z0-9_/.#-]{1,512}$")) then empty else "\(.name): bad logGroup \(.logGroup)" end) ),
+                          ( $all[0].delegateSets | group_by(.name)[] | select(length > 1) | "duplicate name \(.[0].name)" ),
+                          ( $all[0].delegateSets | group_by(.infraDefinition)[] | select(length > 1) | "duplicate infraDefinition \(.[0].infraDefinition)" ),
+                          ( $all[0].delegateSets | map(.delegateName // .name) | group_by(.)[] | select(length > 1) | "duplicate delegateName \(.[0])" ),
+                          ( $all[0].delegateSets | group_by(.environment)[] | select((map(.tier == "prod") | unique | length) > 1)
+                            | "environment \(.[0].environment) mixes prod and non-prod sets" ),
+                          ( $s | group_by([.service, .environment, .wave])[] | select(length > 1)
+                            | "sets \(map(.name) | join(", ")) share service \(.[0].service) + environment \(.[0].environment) in wave \(.[0].wave); their AI Verify would share one monitored service" )' "$W/sel.json")
+                      [ -z "$errors" ] || { echo "$errors" >&2; die "config/deployments.yaml is invalid (nothing was deployed)"; }
+
+                      # Self-upgrade guard: a delegate must never deploy over itself (the run would die mid-rollout).
+                      guard=$(jq -r --arg sel "$DEPLOYER_SELECTOR" --arg rn "$RUNNER_NAME" --arg rt "$RUNNER_TAGS" '
+                        ($sel | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $s
+                        | ($rt | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")) | sort) as $rtags
+                        | .delegateSets[]
+                        | ([.name, .delegateName] + .delegateTags | unique) as $ids
+                        | (if ($ids | map(. as $i | $s | index($i)) | any) then
+                             "\(.name): its name/tags \($ids | map(select(. as $i | $s | index($i)))) are deployer selectors; this run would upgrade its own deployer"
+                           else empty end),
+                          (if $rn != "" and ($rn == .delegateName or $rn == .name) then "\(.name): this step is running on that delegate set (DELEGATE_NAME=\($rn))"
+                           elif ($rtags | length) > 0 and $rtags == (.delegateTags | sort) then
+                             "\(.name): this step is running on a delegate with that set'"'"'s tags (\($rt))"
+                           else empty end)' "$W/sel.json")
+                      [ -z "$guard" ] || { echo "$guard" >&2; die "self-upgrade guard: use a deployer delegate outside these sets (deployerSelector), or exclude them with onlyTargets (nothing was deployed)"; }
+                      echo "deployer: selector=[$DEPLOYER_SELECTOR] runner=${RUNNER_NAME:-unknown}; no selected set can upgrade it"
+
+                      # Fingerprint per set: everything that ends up in the deployment (not wave, labels or tier).
+                      jq -c '.delegateSets[]' "$W/sel.json" > "$W/sets.jsonl"
+                      : > "$W/fp.jsonl"
+                      while IFS= read -r s; do
+                        fp=$(jq -cS '{service, artifactSource, environment, infraDefinition, image, delegateName, delegateTags,
+                                      tokenOrg, tokenProject, manageToken, secretManager, logGroup, redeploy: (.redeploy // 0)}' <<<"$s" | sha)
+                        jq -c --arg fp "$fp" '. + {fp: $fp}' <<<"$s" >> "$W/fp.jsonl"
+                      done < "$W/sets.jsonl"
+
+                      # Change detection: the last SUCCESSFUL deploy of each set in this pipeline's history (public execution
+                      # summary API). Each wave cell's matrix value ends with the set's fingerprint; a set whose last success
+                      # carries the same fingerprint is already running this config and is skipped. A set that was rolled back
+                      # or never deployed has no matching success, so it is deployed.
+                      echo '{}' > "$W/last.json"
+                      if [ "$FORCE" != true ]; then
+                        : "${HARNESS_API_KEY:?harnessApiKey is required for change detection}"
+                        printf 'x-api-key: %s\nContent-Type: application/json\n' "$HARNESS_API_KEY" > "$W/h"
+                        Q="accountIdentifier=${ACCOUNT_ID}&orgIdentifier=${ORG_ID}&projectIdentifier=${PROJECT_ID}&pipelineIdentifier=${PIPELINE_ID}"
+                        for page in 0 1 2 3; do   # newest first, up to 200 executions
+                          code=$(curl -sS -o "$W/page.json" -w '%{http_code}' -X POST -H @"$W/h" --data '{"filterType":"PipelineExecution"}' \
+                            "${HARNESS_URL%/}/pipeline/api/pipelines/execution/summary?${Q}&page=${page}&size=50" || echo 000)
+                          [ "$code" = 200 ] || die "execution history: HTTP $code $(jq -r '.message // empty' "$W/page.json" 2>/dev/null) (run with force=true to deploy without change detection)"
+                          # Newest execution first; inside one execution a set has at most one cell. First hit per set wins.
+                          jq --slurpfile prev "$W/last.json" '
+                            reduce (.data.content[]? | (.layoutNodeMap // {}) | to_entries[] | .value
+                                    | select(.status == "Success") | .strategyMetadata.matrixmetadata.matrixvalues.cell? // empty
+                                    | select(type == "string") | split(":") | select(length >= 2)) as $c
+                              ($prev[0]; if has($c[0]) then . else . + {($c[0]): $c[-1]} end)' "$W/page.json" > "$W/last.new"
+                          mv "$W/last.new" "$W/last.json"
+                          jq -e '(.data.content // []) | length == 50' "$W/page.json" >/dev/null || break
+                          jq -e --slurpfile l "$W/last.json" '[.delegateSets[].name] - ($l[0] | keys) | length == 0' "$W/sel.json" >/dev/null && break
+                        done
+                      fi
+
+                      # Decide per set. Token rotation runs (cron trigger) redeploy every set whose token the rollout manages,
+                      # with tokenAction=rotate; their image is unchanged. Sets with unmanaged tokens are skipped on such runs.
+                      jq -c --slurpfile l "$W/last.json" --arg force "${FORCE:-false}" --arg rotate "$ROTATE" '
+                        . as $d | ($l[0][$d.name] // "") as $prev
+                        | . + { previous: $prev,
+                                deploy: (if $rotate == "true" then $d.manageToken
+                                         elif $force == "true" then true
+                                         else ($prev != $d.fp) end),
+                                tokenAction: (if ($d.manageToken | not) then "none" elif $rotate == "true" then "rotate" else "ensure" end) }' \
+                        "$W/fp.jsonl" > "$W/plan.jsonl"
+                      while IFS='|' read -r n prev fp dep img; do
+                        if [ "$dep" = true ]; then
+                          echo "  deploy  $n  image $img  fingerprint $prev -> $fp"; DEPLOY+="${DEPLOY:+,}$n"
+                        else
+                          echo "  skip    $n  image $img  unchanged since its last successful deploy ($fp)"; SKIPPED+="${SKIPPED:+,}$n"
+                        fi
+                      done < <(jq -r '[.name, (if .previous == "" then "none" else .previous end), .fp, (.deploy | tostring), .image] | join("|")' "$W/plan.jsonl")
+
+                      # Matrix cells, ":"-separated (the deploy template splits them):
+                      #  0 name 1 service 2 environment 3 infraDefinition 4 image 5 artifactSource 6 delegateName 7 tokenOrg
+                      #  8 tokenProject 9 delegateTags (comma, "-" = none) 10 tokenAction 11 secretManager 12 logGroup 13 fingerprint
+                      # An empty matrix fails its stage even when the stage's condition is false, so an empty wave gets one
+                      # placeholder cell and WAVEn_SIZE=0; the wave's condition (WAVEn_SIZE != "0") skips it.
+                      for n in 1 2 3; do
+                        w=$(jq -sc --argjson w "$n" '[.[] | select(.deploy and .wave == $w)
+                              | [.name, .service, .environment, .infraDefinition, .image, .artifactSource, .delegateName, .tokenOrg,
+                                 .tokenProject, (if (.delegateTags | length) == 0 then "-" else (.delegateTags | join(",")) end),
+                                 .tokenAction, .secretManager, .logGroup, .fp] | join(":")]' "$W/plan.jsonl")
+                        printf -v "WAVE${n}_SIZE" '%s' "$(jq 'length' <<<"$w")"
+                        [ "$w" != "[]" ] || w='["none:none:none:none:none:none:none:-:-:-:none:-:-:none"]'
+                        printf -v "WAVE$n" '%s' "$w"
+                      done
+                      echo "wave1 ($WAVE1_SIZE): $WAVE1"; echo "wave2 ($WAVE2_SIZE): $WAVE2"; echo "wave3 ($WAVE3_SIZE): $WAVE3"
+                      [ -n "$DEPLOY" ] || echo "Nothing changed: every selected set already runs its config. Use force=true to redeploy."
+                environmentVariables:
+                  - name: CONFIG_REPO
+                    type: String
+                    value: <+variable.delegate_config_repo>
+                  - name: CONFIG_BRANCH
+                    type: String
+                    value: <+variable.delegate_config_branch>
+                  - name: CONFIG_REF          # set by a git trigger; empty on manual/cron runs -> branch HEAD
+                    type: String
+                    value: <+trigger.commitSha>
+                  - name: TIER                # which delegate sets this pipeline owns (delegateSets[].tier)
+                    type: String
+                    value: <+input>
+                  - name: ONLY_TARGETS
+                    type: String
+                    value: <+input>
+                  - name: FORCE               # true = deploy the selected sets even if unchanged
+                    type: String
+                    value: <+input>
+                  - name: TRIGGER_TYPE        # SCHEDULER_CRON = token rotation run
+                    type: String
+                    value: <+pipeline.triggerType>
+                  - name: DEFAULT_SECRET_MANAGER
+                    type: String
+                    value: <+variable.delegate_token_secret_manager>
+                  - name: GIT_TOKEN
+                    type: String
+                    value: <+input>
+                  - name: GITHUB_API_URL      # https://api.github.com, or https://<host>/api/v3 for GitHub Enterprise
+                    type: String
+                    value: <+input>
+                  - name: HARNESS_API_KEY     # reads this pipeline's execution history (change detection)
+                    type: String
+                    value: <+input>
+                  - name: DEPLOYER_SELECTOR
+                    type: String
+                    value: <+variable.delegate_deployer_selector>
+                  - name: HARNESS_URL
+                    type: String
+                    value: <+variable.delegate_manager_url>
+                  - name: ACCOUNT_ID
+                    type: String
+                    value: <+account.identifier>
+                  - name: ORG_ID
+                    type: String
+                    value: <+pipeline.orgIdentifier>
+                  - name: PROJECT_ID
+                    type: String
+                    value: <+pipeline.projectIdentifier>
+                  - name: PIPELINE_ID
+                    type: String
+                    value: <+pipeline.identifier>
+                outputVariables:
+                  - name: WAVE1
+                    type: String
+                    value: WAVE1
+                  - name: WAVE2
+                    type: String
+                    value: WAVE2
+                  - name: WAVE3
+                    type: String
+                    value: WAVE3
+                  - name: WAVE1_SIZE
+                    type: String
+                    value: WAVE1_SIZE
+                  - name: WAVE2_SIZE
+                    type: String
+                    value: WAVE2_SIZE
+                  - name: WAVE3_SIZE
+                    type: String
+                    value: WAVE3_SIZE
+                  - name: CONFIG_SHA
+                    type: String
+                    value: CONFIG_SHA
+                  - name: DEPLOY
+                    type: String
+                    value: DEPLOY
+                  - name: SKIPPED
+                    type: String
+                    value: SKIPPED

@@ -1,0 +1,75 @@
+# Monitored service template: delegate logs in CloudWatch Logs, for the AI Verify step in Deploy_Delegate_ECS (v5+).
+# One template for every delegate set; the Verify step passes the set's log group (/ecs/<delegateName>) and
+# the stage's service/env.
+#
+# How Canary analysis finds the new tasks: ECS steps do not report instance names to Verify, so CV compares
+# hosts by their logs. Hosts that were logging before the deployment are the control (old tasks), hosts that
+# appear after it are the test (canary tasks). host = ECS task id, parsed from the stream delegate/delegate/<taskId>.
+#
+# Data is collected by a delegate through the AWS connector and region of the set's infrastructure definition
+# (Deploy_Delegate_ECS passes <+infra.connectorRef> / <+infra.region>), so logs are read in the same account and
+# region the set is deployed to. That connector's role needs CloudWatch Logs read (logs:StartQuery,
+# logs:GetQueryResults, logs:DescribeLogGroups) and the connector should be pinned to the deployer delegate, so
+# collection never runs on the canary it is judging.
+# Lines that look like they carry a token/secret/password are dropped in the query, so they never reach Harness.
+#
+# v2: also drops the log lines of CV's own data collection (thread cvngParallelExecutor, logger io.harness.antlr /
+# io.harness.cvng). The collection task can land on the canary being verified; its lines then show up only on the
+# canary, look like new log patterns, and fail Verify (seen on wave 2: 15 unknown clusters, all CV collection).
+# v3: connector and region come from the set's infrastructure definition (were fixed to aws_ecs_deploy / us-west-2).
+template:
+  name: Delegate Logs
+  identifier: delegate_ecs_logs
+  versionLabel: v1.0
+  type: MonitoredService
+  orgIdentifier: InternalOps
+  tags: {}
+  spec:
+    serviceRef: <+input>
+    environmentRef: <+input>
+    type: Application
+    sources:
+      healthSources:
+        - name: Delegate CloudWatch Logs
+          identifier: delegate_cloudwatch_logs
+          type: CloudWatchLog
+          version: v2
+          spec:
+            connectorRef: <+monitoredService.variables.awsConnector>
+            healthSourceParams:
+              region: <+monitoredService.variables.region>
+            queryDefinitions:
+              - name: delegate logs
+                identifier: delegate_logs
+                groupName: delegate_logs
+                query: |-
+                  fields @timestamp as ts, @message as msg
+                  | filter @message like /\S/
+                  | filter @message not like /(?i)(token|secret|password|apikey|api_key|authorization)/
+                  | filter @message not like /cvngParallelExecutor|io\.harness\.antlr|io\.harness\.cvng/
+                  | parse @logStream "delegate/delegate/*" as host
+                  | sort @timestamp desc
+                  | limit 10000
+                queryParams:
+                  region: <+monitoredService.variables.region>
+                  logGroups:
+                    - <+monitoredService.variables.logGroup>
+                  serviceInstanceField: $.host
+                  messageIdentifier: $.msg
+                  timeStampIdentifier: $.ts
+                liveMonitoringEnabled: false
+                continuousVerificationEnabled: true
+      changeSources: []
+    variables:
+      - name: logGroup
+        type: String
+        description: CloudWatch log group of the delegate set, /ecs/<delegateName>
+        value: <+input>
+      - name: awsConnector
+        type: String
+        description: AWS connector that reads the log group (the set's infra connector)
+        value: <+input>
+      - name: region
+        type: String
+        description: AWS region of the log group (the set's infra region)
+        value: <+input>
